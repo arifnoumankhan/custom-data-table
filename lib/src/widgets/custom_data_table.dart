@@ -4,6 +4,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show kIsWeb, mapEquals;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RendererBinding;
+import 'package:flutter/semantics.dart' show OrdinalSortKey;
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -11,12 +13,35 @@ import '../models/pagination_per_page_option.dart';
 import '../models/table_action.dart';
 import '../models/table_column.dart';
 import '../theme/table_theme.dart';
+import '../utils/hairline.dart';
 import 'custom_pagination_control_widget.dart';
+import 'expansion/expanded_row_shell.dart';
+import 'popover/column_filter_popover.dart';
+import 'popover/column_visibility_popover.dart';
+import 'popover/export_popover.dart';
+import 'popover/row_action_menu.dart';
+import 'popover/table_confirm_toast.dart';
+import 'popover/table_popover.dart';
+import 'states/table_bulk_bar.dart';
+import 'states/table_empty_state.dart';
+import 'states/table_footer_strip.dart';
+import 'states/table_skeleton.dart';
+import 'toolbar/table_glyphs.dart';
+import 'toolbar/table_icon_button_face.dart';
+import 'toolbar/table_sort_glyph.dart';
+import 'toolbar/table_toolbar.dart';
+import 'toolbar/table_toolbar_search.dart';
 
 export '../theme/table_theme.dart' show TableStylePreset, TableStylePresets, TableSurfaceTone;
 
+typedef _ColumnSplit = ({
+  List<TableColumn> special,
+  List<TableColumn> frozen,
+  List<TableColumn> scrollable,
+});
+
 typedef RowColorBuilder = Color Function(BuildContext context, int index);
-/// Optional 4px left severity stripe per data row. Return null → no stripe.
+/// Optional 3px left severity stripe (also tints the row) per data row. Return null → no stripe.
 typedef RowAccentBuilder = Color? Function(
   BuildContext context,
   int index,
@@ -31,8 +56,8 @@ typedef ActionCallback = void Function(
 ///
 /// Supports pagination, multi-column sorting, row selection, frozen columns,
 /// inline cell editing, column resizing/reordering, bulk actions, virtual
-/// scrolling, conditional row formatting, export hooks, and 10 built-in style
-/// presets.
+/// scrolling, conditional row formatting, export hooks, and four built-in style
+/// presets (`barioo`, `classic`, `compact`, `refined`).
 ///
 /// ## Minimal usage
 /// ```dart
@@ -233,6 +258,53 @@ class CustomDataTable extends StatefulWidget {
   final bool enableStylePicker;
   final ValueChanged<TableStylePreset>? onStylePresetChanged;
 
+  // --- Refined chrome (all optional; defaults reproduce the new look) ---
+
+  /// Search renders as an icon button that expands into the input (default).
+  /// `false` keeps an always-visible search field.
+  final bool collapsibleSearch;
+
+  /// Tooltip of the collapsed search icon. Default `'Search'`.
+  final String? searchToggleTooltip;
+
+  /// Builds the tooltip/semantics label of the search icon while a (trimmed,
+  /// non-empty) search is active. Default `Search (filtered by "<q>")`.
+  final String Function(String query)? searchActiveLabelBuilder;
+
+  /// Tooltip of the search clear button. Default `'Clear search'`.
+  final String? searchClearTooltip;
+
+  /// Tooltip of the export button. Default `'Export (N columns)'`.
+  final String? exportTooltip;
+
+  /// Show shimmering skeleton rows while [isLoading] and there are no rows
+  /// to show yet (first load / empty data). While rows are already shown
+  /// (reload, page change, search) the rows stay visible under a dim
+  /// overlay with a spinner, as before. A [loadingWidget] always wins;
+  /// `false` always uses the dim spinner overlay.
+  final bool skeletonLoading;
+
+  /// Accessibility label of a row's selection checkbox. Default
+  /// `'Select row'`.
+  final String? selectRowLabel;
+
+  /// Accessibility label of the header "select all" checkbox. Default
+  /// `'Select all'`.
+  final String? selectAllLabel;
+
+  /// Accessibility label of a row's expand chevron. Default `'Row details'`.
+  final String Function(int rowIndex, Map<String, dynamic> rowData)?
+      expandChevronLabelBuilder;
+
+  /// How an expanded-row panel is laid out. Default: sticky to the left edge
+  /// and clamped to the visible width.
+  final ExpandedRowLayout expandedRowLayout;
+
+  /// Copy overrides of the built-in empty state (ignored when
+  /// [emptyStateWidget] is given).
+  final String? emptyStateTitle;
+  final String? emptyStateClearLabel;
+
   const CustomDataTable({
     super.key,
     // Legacy
@@ -274,7 +346,7 @@ class CustomDataTable extends StatefulWidget {
     this.actions,
     this.actionWidgets,
     this.showActions = false,
-    this.actionsColumnWidth = 60,
+    this.actionsColumnWidth = 56,
     // Layout
     this.responsive = true,
     this.enableHorizontalScroll = true,
@@ -370,6 +442,19 @@ class CustomDataTable extends StatefulWidget {
     this.totalItems,
     this.enableStylePicker = true,
     this.onStylePresetChanged,
+    // Refined chrome
+    this.collapsibleSearch = true,
+    this.searchToggleTooltip,
+    this.searchActiveLabelBuilder,
+    this.searchClearTooltip,
+    this.exportTooltip,
+    this.skeletonLoading = true,
+    this.selectRowLabel,
+    this.selectAllLabel,
+    this.expandChevronLabelBuilder,
+    this.expandedRowLayout = ExpandedRowLayout.stickyViewport,
+    this.emptyStateTitle,
+    this.emptyStateClearLabel,
   })  : assert((headers != null && rows != null) || (columns != null && data != null),
             'Either provide headers/rows or columns/data'),
         assert(
@@ -398,8 +483,15 @@ class _CustomDataTableState extends State<CustomDataTable> {
   final Map<String, dynamic> _columnFilters = {};
   final Map<String, List<dynamic>> _generatedFilterOptions = {};
   Map<String, double> _resizedWidths = {};
-  final Set<int> _expandedRows = {};
+  /// Expanded rows keyed by [_rowId] so they survive re-sorting / paging.
+  final Set<String> _expandedRowIds = {};
+  String? _revealRowId;
+  final TablePopoverController _popover = TablePopoverController();
+  String _lastEmittedSearch = '';
+  double? _resizeStartBonus;
   String? _resizingColumnKey;
+  String? _draggingColumnKey;
+  final ValueNotifier<bool> _bodyScrolled = ValueNotifier<bool>(false);
   double? _resizeStartX;
   double? _resizeStartWidth;
 
@@ -450,6 +542,7 @@ class _CustomDataTableState extends State<CustomDataTable> {
     }
     
     _searchController = TextEditingController(text: widget.searchQuery);
+    _lastEmittedSearch = widget.searchQuery.trim();
     _stylePreset = widget.defaultStylePreset ?? TableStylePresets.barioo;
     _initializeData();
     _columnOrder = List.generate(_columns.length, (i) => i);
@@ -464,7 +557,7 @@ class _CustomDataTableState extends State<CustomDataTable> {
     _generateFilterOptions();
 
     _horizontalScrollController = ScrollController();
-    _verticalScrollController = ScrollController();
+    _verticalScrollController = ScrollController()..addListener(_onBodyVScroll);
     _headerHorizontalScrollController = ScrollController();
     if (_hasFooterContent) {
       _footerHorizontalScrollController = ScrollController();
@@ -476,9 +569,17 @@ class _CustomDataTableState extends State<CustomDataTable> {
   void didUpdateWidget(covariant CustomDataTable oldWidget) {
     super.didUpdateWidget(oldWidget);
 
+    // The parent echoes the trimmed query back; never rewrite what the user
+    // typed when only surrounding whitespace differs (blur cleans it up).
     if (oldWidget.searchQuery != widget.searchQuery &&
-        _searchController.text != widget.searchQuery) {
+        _searchController.text.trim() != widget.searchQuery.trim()) {
       _searchController.text = widget.searchQuery;
+    }
+    if (oldWidget.searchQuery != widget.searchQuery) {
+      _lastEmittedSearch = widget.searchQuery.trim();
+    }
+    if (oldWidget.columnVisibility != widget.columnVisibility) {
+      _popover.markDirty();
     }
 
     // Footer controller management
@@ -509,7 +610,6 @@ class _CustomDataTableState extends State<CustomDataTable> {
         _selectedRows.clear();
         _notifySelectionChanged();
       }
-      _expandedRows.clear();
     }
 
     if (widget.runtimeFrozenColumns != oldWidget.runtimeFrozenColumns) {
@@ -530,6 +630,11 @@ class _CustomDataTableState extends State<CustomDataTable> {
     }
 
     if (dataChanged) {
+      // Keep expansion of rows that still exist; drop stale ids.
+      if (_expandedRowIds.isNotEmpty) {
+        final live = _data.map(_rowId).toSet();
+        _expandedRowIds.removeWhere((id) => !live.contains(id));
+      }
       _generateFilterOptions();
       _applyFilters();
       if (_sortColumnKey != null || _sortConfigs.isNotEmpty) {
@@ -550,12 +655,15 @@ class _CustomDataTableState extends State<CustomDataTable> {
       _footerHorizontalScrollController!.removeListener(_syncFooterToBody);
     }
     _horizontalScrollController.dispose();
+    _verticalScrollController.removeListener(_onBodyVScroll);
     _verticalScrollController.dispose();
+    _bodyScrolled.dispose();
     _headerHorizontalScrollController?.dispose();
     _footerHorizontalScrollController?.dispose();
     _editingController?.dispose();
     _editingFocusNode?.dispose();
     _searchController.dispose();
+    _popover.dispose();
     super.dispose();
   }
 
@@ -599,7 +707,7 @@ class _CustomDataTableState extends State<CustomDataTable> {
     _filteredData = List.from(_data);
 
     if (widget.expandedRowBuilder != null) {
-      _columns.insert(0, const TableColumn(key: '_expand', header: '', width: 40, sortable: false));
+      _columns.insert(0, const TableColumn(key: '_expand', header: '', width: 36, sortable: false));
     }
     if (widget.showRowNumbers) {
       _columns.insert(
@@ -607,14 +715,14 @@ class _CustomDataTableState extends State<CustomDataTable> {
           TableColumn(
               key: '_rowNumber',
               header: widget.rowNumberHeader,
-              width: 60,
+              width: 48,
               sortable: false,
               alignment: TextAlign.center));
     }
     if (widget.enableRowSelection) {
       final insertIndex = widget.showRowNumbers ? 1 : 0;
       _columns.insert(
-          insertIndex, const TableColumn(key: '_checkbox', header: '', width: 50, sortable: false));
+          insertIndex, const TableColumn(key: '_checkbox', header: '', width: 40, sortable: false));
     }
     if (widget.showActions &&
         ((widget.actions?.isNotEmpty ?? false) || (widget.actionWidgets?.isNotEmpty ?? false))) {
@@ -666,6 +774,12 @@ class _CustomDataTableState extends State<CustomDataTable> {
       _horizontalScrollController.addListener(_syncBodyToFooter);
       _footerHorizontalScrollController!.addListener(_syncFooterToBody);
     }
+  }
+
+  void _onBodyVScroll() {
+    if (!_verticalScrollController.hasClients) return;
+    final scrolled = _verticalScrollController.offset > 0;
+    if (_bodyScrolled.value != scrolled) _bodyScrolled.value = scrolled;
   }
 
   void _syncBodyToHeader() {
@@ -803,8 +917,9 @@ class _CustomDataTableState extends State<CustomDataTable> {
 
   void _applyFilters() {
     _filteredData = List.from(_data);
-    if (widget.showSearch && _searchQuery.isNotEmpty) {
-      final q = _searchQuery.toLowerCase();
+    final trimmedQuery = _searchQuery.trim();
+    if (widget.showSearch && trimmedQuery.isNotEmpty) {
+      final q = trimmedQuery.toLowerCase();
       _filteredData = _filteredData
           .where((row) => row.values.any((v) => v?.toString().toLowerCase().contains(q) ?? false))
           .toList();
@@ -840,13 +955,19 @@ class _CustomDataTableState extends State<CustomDataTable> {
     });
   }
 
-  void _onSearchChanged(String query) {
+  /// Receives the RAW text from the toolbar on every edit / clear. The text
+  /// is trimmed before emission and emissions that do not change the trimmed
+  /// query are skipped.
+  void _onSearchChanged(String raw) {
     _searchDebounceTimer?.cancel();
     setState(() {
-      _searchQuery = query;
+      _searchQuery = raw;
     });
+    final query = raw.trim();
     _searchDebounceTimer = Timer(widget.searchDebounceDuration, () {
       if (!mounted) return;
+      if (query == _lastEmittedSearch) return;
+      _lastEmittedSearch = query;
       if (widget.isLocalSearch) {
         setState(() {
           _applyFilters();
@@ -1079,7 +1200,7 @@ class _CustomDataTableState extends State<CustomDataTable> {
     if (widget.validateCellValue != null) {
       final err = widget.validateCellValue!(context, rowIndex, key, newValue);
       if (err != null) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+        showTableToast(context, err);
         return;
       }
     }
@@ -1122,24 +1243,14 @@ class _CustomDataTableState extends State<CustomDataTable> {
     final data = indices.map((i) => _displayData[i]).toList();
     const destructive = ['delete', 'remove', 'archive', 'deactivate'];
     if (destructive.contains(action.key.toLowerCase())) {
-      showDialog(
-        context: context,
-        builder: (_) => AlertDialog(
-          title: Text(action.tooltip),
-          content: Text(
-              'Are you sure you want to ${action.tooltip.toLowerCase()} ${indices.length} row(s)?'),
-          actions: [
-            TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Cancel')),
-            TextButton(
-              onPressed: () {
-                Navigator.of(context).pop();
-                widget.onBulkActionTap?.call(context, action.key, indices, data);
-              },
-              style: TextButton.styleFrom(foregroundColor: Theme.of(context).colorScheme.error),
-              child: Text(action.tooltip),
-            ),
-          ],
-        ),
+      showTableConfirmDialog(
+        context,
+        title: action.tooltip,
+        message:
+            'Are you sure you want to ${action.tooltip.toLowerCase()} ${indices.length} row(s)?',
+        confirmLabel: action.tooltip,
+        style: _resolvedStyle,
+        onConfirm: () => widget.onBulkActionTap?.call(context, action.key, indices, data),
       );
     } else {
       widget.onBulkActionTap?.call(context, action.key, indices, data);
@@ -1317,12 +1428,43 @@ class _CustomDataTableState extends State<CustomDataTable> {
   // Width resolution
   // ---------------------------------------------------------------------------
 
-  double get _horizontalMargin =>
-      math.max(12.0, math.max(widget.cellPadding.left, widget.cellPadding.right));
+  /// Section insets were replaced by per-cell padding ([_cellPadH]); kept as a
+  /// zero getter so DataTable paths and footers stay in sync.
+  double get _horizontalMargin => 0.0;
+
+  static const _systemKeys = ['_checkbox', '_rowNumber', '_actions', '_expand'];
+
+  /// Index of [col] among the caller's own columns (`widget.columns` order),
+  /// ignoring the system columns (expand, checkbox, row number, actions).
+  int _userColumnIndex(TableColumn col) {
+    var i = 0;
+    for (final c in _columns) {
+      if (_systemKeys.contains(c.key)) continue;
+      if (identical(c, col) || c.key == col.key) return i;
+      i++;
+    }
+    return -1;
+  }
+
+  /// Horizontal padding inside every data cell/header cell. Honours a
+  /// non-default [CustomDataTable.cellPadding], otherwise the preset's value.
+  double get _padH {
+    const def = EdgeInsets.symmetric(vertical: 8, horizontal: 8);
+    final p = widget.cellPadding;
+    if (p != def) return (p.left + p.right) / 2;
+    return _stylePreset.cellHorizontalPadding;
+  }
+
+  /// Cell padding for [col]: system columns are padded 0 and centred.
+  double _cellPadH(TableColumn col) => _systemKeys.contains(col.key) ? 0.0 : _padH;
 
   /// Extra width per data column when the table is narrower than its
   /// viewport — kills the phantom horizontal scrollbar on wide screens.
   double _stretchBonus = 0;
+
+  /// Demo: 14px cell padding (+4px checkbox margin), left aligned.
+  static const double _kRowNumberInset = 14;
+  static const double _kCheckboxInset = 18;
 
   static const _stretchSkipKeys = ['_checkbox', '_rowNumber', '_actions', '_expand'];
 
@@ -1330,7 +1472,10 @@ class _CustomDataTableState extends State<CustomDataTable> {
     final idx = _columns.indexOf(col);
     final w = idx < resolvedWidths.length ? resolvedWidths[idx] : widget.defaultColumnWidth;
     final bonus = _stretchSkipKeys.contains(col.key) ? 0.0 : _stretchBonus;
-    return (w + bonus).roundToDouble();
+    // Declared widths are the content width; the cell shell adds padH on each
+    // side so existing layouts do not lose text area (compromise vs. the
+    // demo's border-box columns). System columns carry no padding.
+    return (w + bonus + 2 * _cellPadH(col)).roundToDouble();
   }
 
   void _updateStretchBonus(double maxWidth) {
@@ -1408,14 +1553,21 @@ class _CustomDataTableState extends State<CustomDataTable> {
   // Frozen split helpers
   // ---------------------------------------------------------------------------
 
-  ({List<TableColumn> special, List<TableColumn> frozen, List<TableColumn> scrollable})
-      _splitColumns(List<TableColumn> visible) {
-    const specialKeys = ['_checkbox', '_rowNumber', '_actions', '_expand'];
+  _ColumnSplit _splitColumns(List<TableColumn> visible) {
+    // Display order of system columns: expand, checkbox, row number, actions
+    // (the row-action menu stays in the left sticky zone, as in 0.1.x).
+    // `_columns` order (and persisted indices) are not touched.
+    const specialRank = {'_expand': 0, '_checkbox': 1, '_rowNumber': 2, '_actions': 3};
     final special = <TableColumn>[];
     final data = <TableColumn>[];
     for (final c in visible) {
-      (specialKeys.contains(c.key) ? special : data).add(c);
+      if (specialRank.containsKey(c.key)) {
+        special.add(c);
+      } else {
+        data.add(c);
+      }
     }
+    special.sort((a, b) => specialRank[a.key]!.compareTo(specialRank[b.key]!));
 
     List<TableColumn> frozen = [];
     List<TableColumn> scrollable = [];
@@ -1443,18 +1595,10 @@ class _CustomDataTableState extends State<CustomDataTable> {
   double _sumWidths(Iterable<TableColumn> cols) =>
       cols.fold<double>(0.0, (s, c) => s + _layoutWidth(c));
 
-  double _sectionOuterWidth(double innerSum) => innerSum + 2 * _horizontalMargin;
-
   double _totalScrollWidth(List<TableColumn> visible) {
-    final split = _splitColumns(visible);
-    if (split.special.isEmpty && split.frozen.isEmpty) {
-      return _sumWidths(visible) + 2 * _horizontalMargin;
-    }
-    var total = 0.0;
-    if (split.special.isNotEmpty) total += _sectionOuterWidth(_sumWidths(split.special));
-    if (split.frozen.isNotEmpty) total += _sectionOuterWidth(_sumWidths(split.frozen));
-    if (split.scrollable.isNotEmpty) total += _sectionOuterWidth(_sumWidths(split.scrollable));
-    return total;
+    // Every region is concatenated without insets, so the total is simply the
+    // sum of all visible column widths.
+    return _sumWidths(visible);
   }
 
   // ---------------------------------------------------------------------------
@@ -1483,10 +1627,11 @@ class _CustomDataTableState extends State<CustomDataTable> {
 
     final headerTextColor = preset.headerSurface == TableSurfaceTone.primary
         ? cs.onPrimary
-        : (widget.headerTextStyle?.color ?? cs.onSurfaceVariant);
+        : (widget.headerTextStyle?.color ?? cs.onSurface);
 
     final headerStyle = (widget.headerTextStyle ??
             baseHeader.copyWith(
+              fontSize: 13,
               fontWeight: preset.headerFontWeight,
               letterSpacing: preset.headerLetterSpacing,
             ))
@@ -1494,25 +1639,37 @@ class _CustomDataTableState extends State<CustomDataTable> {
 
     final cellStyle = (widget.cellTextStyle ??
             baseCell.copyWith(
+              fontSize: 13,
               fontWeight: FontWeight.w400,
-              height: 1.38,
-              letterSpacing: 0.12,
+              height: 1.35,
+              letterSpacing: 0,
             ))
         .copyWith(color: widget.cellTextStyle?.color ?? cs.onSurface);
 
-    final totalStyle = widget.totalTextStyle ??
-        (tt.bodyMedium ?? const TextStyle()).copyWith(fontWeight: FontWeight.bold);
+    final totalStyle = CdtFooterStyle.textStyle(
+      context,
+      callerStyle: widget.totalTextStyle,
+      cellFontSize: 13,
+    );
 
     final isMobile = MediaQuery.sizeOf(context).width < 768;
-    final outerBorderColor = cs.outlineVariant.withValues(alpha: 0.65);
     final resolved = _resolvedStyle!;
 
-    final leftAccent = preset.containerLeftAccentWidth > 0 && resolved.containerAccentColor != null
-        ? BorderSide(color: resolved.containerAccentColor!, width: preset.containerLeftAccentWidth)
-        : BorderSide.none;
+    final leftAccentColor =
+        preset.containerLeftAccentWidth > 0 ? resolved.containerAccentColor : null;
+    // Inner clip radius = outer radius minus the border width, so the clipped
+    // content never covers the (uniform, rounded) border stroke.
+    final bw = snapHairline(context, preset.outerBorderWidth);
+    final r = preset.outerBorderRadius;
+    BorderRadius shrink(BorderRadius b) => BorderRadius.only(
+          topLeft: _shrinkRadius(b.topLeft, bw),
+          topRight: _shrinkRadius(b.topRight, bw),
+          bottomLeft: _shrinkRadius(b.bottomLeft, bw),
+          bottomRight: _shrinkRadius(b.bottomRight, bw),
+        );
 
     return LayoutBuilder(builder: (context, constraints) {
-      _updateStretchBonus(constraints.maxWidth);
+      _updateStretchBonus(constraints.maxWidth - 2 * bw);
       final parentMaxHeight = constraints.maxHeight.isFinite
           ? constraints.maxHeight
           : MediaQuery.of(context).size.height;
@@ -1522,22 +1679,18 @@ class _CustomDataTableState extends State<CustomDataTable> {
           : math.max(200.0, parentMaxHeight - reserved);
 
       return DecoratedBox(
-        decoration: BoxDecoration(borderRadius: preset.outerBorderRadius),
-        child: ClipRRect(
-          borderRadius: preset.outerBorderRadius,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: cs.surface,
-              border: Border(
-                left: leftAccent,
-                top: BorderSide(color: outerBorderColor),
-                right: BorderSide(color: outerBorderColor),
-                bottom: BorderSide(color: outerBorderColor),
-              ),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16.0),
-              child: Column(
+        decoration: BoxDecoration(
+          color: cs.surface,
+          borderRadius: r,
+          border: Border.all(color: cs.outlineVariant, width: bw),
+        ),
+        child: Padding(
+         padding: EdgeInsets.all(bw),
+         child: ClipRRect(
+          borderRadius: shrink(r),
+          child: Stack(
+            children: [
+              Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   // ---- Toolbar ----
@@ -1549,11 +1702,23 @@ class _CustomDataTableState extends State<CustomDataTable> {
                       (widget.bulkActions?.isNotEmpty ?? false))
                     _buildBulkActionsToolbar(context),
 
-                  // ---- Mobile search ----
-                  if (isMobile && widget.showSearch)
+                  // ---- Compact search row (always-visible search on phones) ----
+                  if (TableToolbar.searchRowBelowToolbar(
+                    showTitleToolbar: widget.showTitleToolbar,
+                    showSearch: widget.showSearch,
+                    collapsibleSearch: widget.collapsibleSearch,
+                    isCompact: isMobile,
+                  ))
                     Padding(
                       padding: const EdgeInsets.all(8.0),
-                      child: _buildSearchField(context),
+                      child: TableInlineSearchField(
+                        controller: _searchController,
+                        onChanged: _onSearchChanged,
+                        hintText: widget.searchHint ?? 'Search...',
+                        width: null,
+                        clearTooltip: widget.searchClearTooltip ?? 'Clear search',
+                        hoverTint: _resolvedStyle!.hoverTint,
+                      ),
                     ),
 
                   // ---- Table body ----
@@ -1562,8 +1727,28 @@ class _CustomDataTableState extends State<CustomDataTable> {
                       child: Stack(
                         fit: StackFit.expand,
                         children: [
-                          _buildScrollableTable(context, contentHeight, headerStyle, cellStyle),
-                          if (widget.isLoading)
+                          LayoutBuilder(
+                            builder: (context, box) => _buildScrollableTable(
+                              context,
+                              box.maxHeight.isFinite
+                                  ? math.min(contentHeight, box.maxHeight)
+                                  : contentHeight,
+                              headerStyle,
+                              cellStyle,
+                            ),
+                          ),
+                          if (widget.isLoading &&
+                              widget.loadingWidget == null &&
+                              widget.skeletonLoading &&
+                              _displayData.isEmpty)
+                            Positioned(
+                              top: preset.headerHeight,
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
+                              child: _buildSkeleton(context),
+                            )
+                          else if (widget.isLoading)
                             Positioned.fill(
                               child: _buildOverlay(
                                 context,
@@ -1572,11 +1757,19 @@ class _CustomDataTableState extends State<CustomDataTable> {
                               ),
                             )
                           else if (_displayData.isEmpty)
-                            Positioned.fill(
+                            Positioned(
+                              top: preset.headerHeight,
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
                               child: _buildOverlay(
                                 context,
                                 dim: false,
+                                alignment: widget.emptyStateWidget != null
+                                    ? Alignment.center
+                                    : Alignment.topLeft,
                                 child: widget.emptyStateWidget ?? _buildDefaultEmpty(context),
+                                absorb: widget.emptyStateWidget != null,
                               ),
                             ),
                         ],
@@ -1588,403 +1781,307 @@ class _CustomDataTableState extends State<CustomDataTable> {
                   if (widget.totalRow != null ||
                       (widget.totalRowByColumnKey != null &&
                           widget.totalRowByColumnKey!.isNotEmpty)) ...[
-                    const SizedBox(height: 8),
                     _buildTotalRow(context, totalStyle),
                   ] else if (widget.showSumTotals) ...[
-                    const SizedBox(height: 8),
                     _buildSumTotalsRow(context, totalStyle),
                   ],
-
-                  const SizedBox(height: 8),
 
                   // ---- Pagination ----
                   if (widget.perPage > 0 && !widget.hidePagination) _buildPagination(context),
                 ],
               ),
-            ),
+              // Optional left accent: overlay inside the clip (no layout shift).
+              if (leftAccentColor != null)
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  bottom: 0,
+                  width: preset.containerLeftAccentWidth,
+                  child: IgnorePointer(child: ColoredBox(color: leftAccentColor)),
+                ),
+            ],
           ),
+         ),
         ),
       );
     });
   }
 
+  Radius _shrinkRadius(Radius r, double by) =>
+      Radius.elliptical(math.max(0.0, r.x - by), math.max(0.0, r.y - by));
+
   // ---------------------------------------------------------------------------
   // Toolbar
   // ---------------------------------------------------------------------------
 
-  Widget _buildToolbar(BuildContext context, bool isMobile) {
-    if (!widget.showTitleToolbar) return const SizedBox.shrink();
+  bool get _hasExport =>
+      widget.showExportButtons &&
+      (widget.onExportCsv != null ||
+          widget.onExportExcel != null ||
+          widget.onExportPdf != null ||
+          widget.onPrintPdf != null);
 
-    final hasToolbar = widget.title != null ||
-        widget.showExportButtons ||
-        widget.enableStylePicker ||
-        (!isMobile && widget.showSearch);
-    if (!hasToolbar) return const SizedBox.shrink();
+  bool get _hasColumnMenu => widget.showColumnVisibilityMenu && _toggleableColumns.isNotEmpty;
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4.0, vertical: 6.0),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(12),
-          color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.06),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12.0, vertical: 10.0),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              if (widget.title != null)
-                Expanded(
-                  child: Text(
-                    widget.title!,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: -0.2,
-                        ),
-                  ),
-                )
-              else
-                const SizedBox.shrink(),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (widget.enableStylePicker)
-                    TableStylePicker(
-                      selected: _stylePreset,
-                      presets: widget.stylePresets,
-                      onChanged: (p) {
-                        setState(() => _stylePreset = p);
-                        widget.onStylePresetChanged?.call(p);
-                        _savePreferences();
-                      },
-                    ),
-                  if (widget.showColumnVisibilityMenu) ...[
-                    const SizedBox(width: 8),
-                    _buildColumnVisibilityMenu(context),
-                  ],
-                  if (!isMobile && widget.showSearch) ...[
-                    const SizedBox(width: 8),
-                    SizedBox(width: 280, child: _buildSearchField(context)),
-                  ],
-                  if (widget.showExportButtons) ...[
-                    const SizedBox(width: 8),
-                    _buildExportMenu(context),
-                  ],
-                ],
-              ),
-            ],
+  Widget _buildToolbar(BuildContext context, bool isCompact) {
+    final hasStyle = widget.enableStylePicker;
+    if (!TableToolbar.hasToolbar(
+      showTitleToolbar: widget.showTitleToolbar,
+      hasTitle: widget.title != null,
+      hasStylePicker: hasStyle,
+      hasColumnMenu: _hasColumnMenu,
+      hasExport: _hasExport,
+      showSearch: widget.showSearch,
+      collapsibleSearch: widget.collapsibleSearch,
+      isCompact: isCompact,
+    )) {
+      return const SizedBox.shrink();
+    }
+    final resolved = _resolvedStyle!;
+    return TableToolbar(
+      title: widget.title,
+      showSearch: widget.showSearch,
+      searchController: _searchController,
+      onSearchChanged: _onSearchChanged,
+      searchHint: widget.searchHint ?? 'Search...',
+      collapsibleSearch: widget.collapsibleSearch,
+      isCompact: isCompact,
+      hoverTint: resolved.hoverTint,
+      searchToggleTooltip: widget.searchToggleTooltip,
+      searchActiveLabelBuilder: widget.searchActiveLabelBuilder,
+      searchClearTooltip: widget.searchClearTooltip,
+      leadingActions: [
+        if (hasStyle)
+          TableStylePicker(
+            selected: _stylePreset,
+            presets: widget.stylePresets,
+            onChanged: (p) {
+              setState(() => _stylePreset = p);
+              widget.onStylePresetChanged?.call(p);
+              _savePreferences();
+            },
           ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSearchField(BuildContext context) {
-    return TextField(
-      controller: _searchController,
-      decoration: InputDecoration(
-        hintText: widget.searchHint ?? 'Search...',
-        prefixIcon: const Icon(Icons.search, size: 20),
-        isDense: true,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-      ),
-      onChanged: _onSearchChanged,
+      ],
+      trailingActions: [
+        if (_hasColumnMenu) _buildColumnVisibilityMenu(context),
+        if (_hasExport) _buildExportMenu(context),
+      ],
     );
   }
 
   Widget _buildColumnVisibilityMenu(BuildContext context) {
     if (!widget.showColumnVisibilityMenu) return const SizedBox.shrink();
-    
+
     final toggleable = _toggleableColumns;
     if (toggleable.isEmpty) return const SizedBox.shrink();
 
-    final totalCount = toggleable.length;
-
     // Check if there are any locked data columns
-    final lockedDataCols = _columns.where((c) => 
-      _isColumnLocked(c.key) && 
+    final lockedDataCols = _columns.where((c) =>
+      _isColumnLocked(c.key) &&
       !['_rowNumber', '_checkbox', '_actions', '_expand'].contains(c.key)
     ).toList();
     final hasLockedDataCols = lockedDataCols.isNotEmpty;
+    final resolved = _resolvedStyle!;
+    final tooltip = widget.columnVisibilityTooltip ?? 'Columns';
 
-    return PopupMenuButton<String>(
-      tooltip: widget.columnVisibilityTooltip ?? 'Columns',
-      icon: Icon(widget.columnVisibilityIcon ?? Icons.view_column),
-      itemBuilder: (context) {
-        return [
-          PopupMenuItem<String>(
-            enabled: false,
-            child: StatefulBuilder(
-              builder: (context, setMenuState) {
-                // IMPORTANT: Read fresh state on each rebuild
-                final visibility = _effectiveColumnVisibility;
-                final currentVisibleCount = toggleable.where((c) => visibility[c.key] ?? true).length;
-                
-                return ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxHeight: math.min(400, MediaQuery.of(context).size.height * 0.6),
-                    minWidth: 250,
-                    maxWidth: 300,
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      // Action bar with count
-                      Wrap(
-                        alignment: WrapAlignment.spaceBetween,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        spacing: 4,
-                        runSpacing: 4,
-                        children: [
-                          Wrap(
-                            spacing: 4,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              InkWell(
-                                onTap: () {
-                                  final newVis = Map<String, bool>.from(visibility);
-                                  for (final col in toggleable) {
-                                    newVis[col.key] = true;
-                                  }
-                                  _onColumnVisibilityChanged(newVis);
-                                  setMenuState(() {});
-                                },
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                  child: Text('Show All', style: TextStyle(fontSize: 11, color: Colors.blue)),
-                                ),
-                              ),
-                              Text('|', style: TextStyle(color: Colors.grey, fontSize: 11)),
-                              InkWell(
-                                onTap: () {
-                                  final newVis = Map<String, bool>.from(visibility);
-                                  for (final col in toggleable) {
-                                    newVis[col.key] = false;
-                                  }
-                                  // Auto-show first if no locked data cols
-                                  if (!hasLockedDataCols && toggleable.isNotEmpty) {
-                                    newVis[toggleable.first.key] = true;
-                                  }
-                                  _onColumnVisibilityChanged(newVis);
-                                  setMenuState(() {});
-                                },
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                  child: Text('Hide All', style: TextStyle(fontSize: 11, color: Colors.blue)),
-                                ),
-                              ),
-                              Text('|', style: TextStyle(color: Colors.grey, fontSize: 11)),
-                              InkWell(
-                                onTap: () {
-                                  final newVis = widget.initialColumnVisibility != null
-                                      ? Map<String, bool>.from(widget.initialColumnVisibility!)
-                                      : {for (final col in toggleable) col.key: true};
-                                  _onColumnVisibilityChanged(newVis);
-                                  setMenuState(() {});
-                                },
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                  child: Text('Reset', style: TextStyle(fontSize: 11, color: Colors.blue)),
-                                ),
-                              ),
-                            ],
-                          ),
-                          Text(
-                            '($currentVisibleCount/$totalCount)',
-                            style: const TextStyle(fontSize: 11, color: Colors.grey),
-                          ),
-                        ],
-                      ),
-                      const Divider(height: 8),
-                      // Scrollable checklist
-                      Flexible(
-                        child: SingleChildScrollView(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: toggleable.map((col) {
-                              final isVisible = visibility[col.key] ?? true;
-                              final isLastVisible = hasLockedDataCols 
-                                  ? false 
-                                  : (currentVisibleCount == 1 && isVisible);
-                              
-                              return CheckboxListTile(
-                                dense: true,
-                                contentPadding: EdgeInsets.zero,
-                                title: Tooltip(
-                                  message: col.header.length > 30 ? col.header : '',
-                                  child: Text(
-                                    col.header,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      color: isLastVisible ? Colors.grey : null,
-                                    ),
-                                  ),
-                                ),
-                                value: isVisible,
-                                onChanged: isLastVisible ? null : (val) {
-                                  if (val != null) {
-                                    final newVis = Map<String, bool>.from(visibility);
-                                    newVis[col.key] = val;
-                                    _onColumnVisibilityChanged(newVis);
-                                    setMenuState(() {});
-                                  }
-                                },
-                              );
-                            }).toList(),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              },
-            ),
-          ),
-        ];
-      },
-      onSelected: (_) {},
+    return TablePopoverTrigger(
+      controller: _popover,
+      id: 'colvis',
+      semanticLabel: 'Column visibility',
+      popoverBuilder: (_) => ColumnVisibilityPopoverContent(
+        columns: [
+          for (final c in _toggleableColumns)
+            TableColumnVisibilityEntry(key: c.key, header: c.header),
+        ],
+        // Read fresh state on each (re)build of the popover.
+        visibility: _effectiveColumnVisibility,
+        hasLockedDataColumns: hasLockedDataCols,
+        initialVisibility: widget.initialColumnVisibility,
+        style: resolved,
+        onChanged: (v) {
+          _onColumnVisibilityChanged(v);
+          _popover.markDirty();
+        },
+      ),
+      builder: (ctx, isOpen, toggle, focusNode) => TableIconButton(
+        icon: widget.columnVisibilityIcon ?? Icons.view_column,
+        glyph:
+            widget.columnVisibilityIcon == null ? TableGlyph.columns : null,
+        tooltip: tooltip,
+        expanded: isOpen,
+        hoverTint: resolved.hoverTint,
+        focusNode: focusNode,
+        onPressed: (_) => toggle(),
+      ),
     );
   }
 
   Widget _buildExportMenu(BuildContext context) {
-    final items = <PopupMenuEntry<String>>[];
-    if (widget.onExportCsv != null) {
-      items.add(const PopupMenuItem(
-          value: 'csv',
-          child: Row(children: [
-            Icon(Icons.file_download, color: Color(0xFF1565C0)),
-            SizedBox(width: 8),
-            Text('Export CSV')
-          ])));
-    }
-    if (widget.onExportExcel != null) {
-      items.add(const PopupMenuItem(
-          value: 'excel',
-          child: Row(children: [
-            Icon(Icons.table_chart, color: Color(0xFF1D6F42)),
-            SizedBox(width: 8),
-            Text('Export Excel')
-          ])));
-    }
-    if (widget.onExportPdf != null) {
-      items.add(const PopupMenuItem(
-          value: 'pdf',
-          child: Row(children: [
-            Icon(Icons.picture_as_pdf, color: Color(0xFFC62828)),
-            SizedBox(width: 8),
-            Text('Export PDF')
-          ])));
-    }
-    if (widget.onPrintPdf != null) {
-      items.add(const PopupMenuItem(
-          value: 'print',
-          child: Row(children: [
-            Icon(Icons.print, color: Color(0xFF424242)),
-            SizedBox(width: 8),
-            Text('Print')
-          ])));
-    }
-    if (items.isEmpty) return const SizedBox.shrink();
+    final kinds = <TableExportKind>[
+      if (widget.onExportCsv != null) TableExportKind.csv,
+      if (widget.onExportExcel != null) TableExportKind.excel,
+      if (widget.onExportPdf != null) TableExportKind.pdf,
+      if (widget.onPrintPdf != null) TableExportKind.print,
+    ];
+    if (kinds.isEmpty) return const SizedBox.shrink();
+    final resolved = _resolvedStyle!;
 
-    return PopupMenuButton<String>(
-      tooltip: 'Export (${_exportableColumns().length} columns)',
-      icon: const Icon(Icons.more_vert),
-      itemBuilder: (_) => items,
-      onSelected: (val) {
-        final headers = _exportHeaders();
-        final data = _exportData();
-        final title = widget.exportFilename ?? widget.title ?? 'Export';
-        switch (val) {
-          case 'csv':
-            widget.onExportCsv!(data, headers);
-          case 'excel':
-            widget.onExportExcel!(data, headers);
-          case 'pdf':
-            widget.onExportPdf!(data, headers, title);
-          case 'print':
-            widget.onPrintPdf!(data, headers, title);
-        }
-      },
+    return TablePopoverTrigger(
+      controller: _popover,
+      id: 'export',
+      semanticLabel: 'Export',
+      popoverBuilder: (_) => ExportPopoverContent(
+        available: kinds,
+        style: resolved,
+        onSelected: (kind) {
+          final headers = _exportHeaders();
+          final data = _exportData();
+          final title = widget.exportFilename ?? widget.title ?? 'Export';
+          switch (kind) {
+            case TableExportKind.csv:
+              widget.onExportCsv!(data, headers);
+            case TableExportKind.excel:
+              widget.onExportExcel!(data, headers);
+            case TableExportKind.pdf:
+              widget.onExportPdf!(data, headers, title);
+            case TableExportKind.print:
+              widget.onPrintPdf!(data, headers, title);
+          }
+        },
+      ),
+      builder: (ctx, isOpen, toggle, focusNode) => TableIconButton(
+        icon: Icons.file_download_outlined,
+        glyph: TableGlyph.download,
+        tooltip: widget.exportTooltip ?? 'Export (${_exportableColumns().length} columns)',
+        semanticLabel: 'Export',
+        expanded: isOpen,
+        hoverTint: resolved.hoverTint,
+        focusNode: focusNode,
+        onPressed: (_) => toggle(),
+      ),
     );
   }
 
   Widget _buildBulkActionsToolbar(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 4),
-      padding: const EdgeInsets.symmetric(horizontal: 8.0, vertical: 4.0),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.primaryContainer.withValues(alpha: 0.3),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Row(
-        children: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8.0),
-            child: Text(
-              '${_selectedRows.length} row(s) selected',
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+    final actions = <CdtBulkBarAction>[];
+    for (final action in widget.bulkActions!) {
+      final show = action.shouldShow == null ||
+          _selectedRows.any((i) =>
+              i < _displayData.length && (action.shouldShow?.call(_displayData[i]) ?? true));
+      if (!show) continue;
+      final key = action.key.toLowerCase();
+      actions.add(CdtBulkBarAction(
+        icon: action.icon,
+        label: action.tooltip,
+        color: action.color,
+        danger: key == 'delete' || key == 'remove',
+        onPressed: () => _handleBulkAction(context, action),
+      ));
+    }
+    return CdtBulkBar(
+      selectedCount: _selectedRows.length,
+      actions: actions,
+      resolved: _resolvedStyle!,
+      onClear: () {
+        setState(() {
+          _selectedRows.clear();
+          _notifySelectionChanged();
+        });
+      },
+    );
+  }
+
+  /// Shimmering placeholder rows (default loading state).
+  Widget _buildSkeleton(BuildContext context) {
+    final split = _splitColumns(_visibleColumns);
+    final cols = <TableColumn>[
+      ...split.special,
+      ...split.frozen,
+      ...split.scrollable,
+    ];
+    final width = _sumWidths(cols);
+    return Semantics(
+      label: 'Loading',
+      child: AbsorbPointer(
+        child: ColoredBox(
+          color: _resolvedStyle!.surfaceColor,
+          child: ClipRect(
+            child: OverflowBox(
+              alignment: Alignment.topLeft,
+              minWidth: width,
+              maxWidth: width,
+              minHeight: 0,
+              maxHeight: double.infinity,
+              child: CdtSkeletonRows(
+                resolved: _resolvedStyle!,
+                horizontalPadding: _padH,
+                rowCount: CdtSkeletonRows.countFor(
+                    rows: _displayData.length, perPage: widget.perPage),
+                columns: [
+                  for (final c in cols)
+                    CdtSkeletonColumn(
+                      key: c.key,
+                      width: _layoutWidth(c),
+                      isSystem: _systemKeys.contains(c.key),
+                    ),
+                ],
+              ),
             ),
           ),
-          const SizedBox(width: 8),
-          ...widget.bulkActions!.map((action) {
-            final show = action.shouldShow == null ||
-                _selectedRows.any((i) =>
-                    i < _displayData.length && (action.shouldShow?.call(_displayData[i]) ?? true));
-            if (!show) return const SizedBox.shrink();
-            return IconButton(
-              icon: Icon(action.icon),
-              tooltip: action.tooltip,
-              color: action.color ?? Theme.of(context).colorScheme.primary,
-              onPressed: () => _handleBulkAction(context, action),
-            );
-          }),
-          IconButton(
-            icon: const Icon(Icons.close),
-            tooltip: 'Clear Selection',
-            onPressed: () {
-              setState(() {
-                _selectedRows.clear();
-                _notifySelectionChanged();
-              });
-            },
-          ),
-        ],
+        ),
       ),
     );
   }
 
-  Widget _buildOverlay(BuildContext context, {required bool dim, required Widget child}) {
+  Widget _buildOverlay(BuildContext context,
+      {required bool dim,
+      required Widget child,
+      bool absorb = true,
+      Alignment alignment = Alignment.center}) {
     return AbsorbPointer(
+      absorbing: absorb,
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: dim
               ? Theme.of(context).colorScheme.scrim.withValues(alpha: 0.08)
               : Colors.transparent,
         ),
-        child: Center(child: child),
+        child: Align(alignment: alignment, child: child),
       ),
     );
   }
 
+  bool get _hasActiveColumnFilters => _columnFilters.values.any((v) => v != null);
+
+  /// Clears the search text and every column filter ("Clear search & filters").
+  void _clearSearchAndFilters() {
+    _searchDebounceTimer?.cancel();
+    _searchController.clear();
+    setState(() {
+      _searchQuery = '';
+      _columnFilters.clear();
+      _applyFilters();
+      if (_sortColumnKey != null || _sortConfigs.isNotEmpty) _sortData();
+    });
+    if (_lastEmittedSearch.isNotEmpty) {
+      _lastEmittedSearch = '';
+      widget.onSearch?.call('');
+      widget.onSearchChanged?.call('');
+    }
+  }
+
   Widget _buildDefaultEmpty(BuildContext context) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(Icons.inbox_outlined, size: 48, color: Theme.of(context).hintColor),
-        const SizedBox(height: 8),
-        Text('No data',
-            style: Theme.of(context)
-                .textTheme
-                .bodyMedium
-                ?.copyWith(color: Theme.of(context).hintColor)),
-      ],
+    final base = CdtEmptyStateLabels(
+      noData: widget.emptyStateTitle ?? 'No data',
+      clearAction: widget.emptyStateClearLabel ?? 'Clear search & filters',
+    );
+    return CdtEmptyState(
+      hasData: _data.isNotEmpty,
+      searchQuery: widget.showSearch ? _searchQuery : '',
+      hasFilters: _hasActiveColumnFilters,
+      iconColor: _resolvedStyle?.iconFaint,
+      labels: base,
+      onClear: _clearSearchAndFilters,
     );
   }
 
@@ -2001,6 +2098,7 @@ class _CustomDataTableState extends State<CustomDataTable> {
       onPrev: widget.onPrev,
       totalItems: widget.totalItems,
       rowsOnPage: _displayData.length,
+      style: _resolvedStyle,
     );
   }
 
@@ -2017,12 +2115,11 @@ class _CustomDataTableState extends State<CustomDataTable> {
     final hasFrozen = split.frozen.isNotEmpty;
     final hasSpecial = split.special.isNotEmpty;
 
-    if (hasFrozen || hasSpecial) {
+    // The sticky-header path now renders through the same row renderer as the
+    // frozen path (a single scrollable strip when nothing is frozen) so rows
+    // get hover / selection / critical states and the unified cell shell.
+    if (hasFrozen || hasSpecial || widget.stickyHeader) {
       return _buildFrozenTable(
-          context, contentHeight, headerStyle, cellStyle, visible, showScrollbars, totalWidth);
-    }
-    if (widget.stickyHeader) {
-      return _buildStickyTable(
           context, contentHeight, headerStyle, cellStyle, visible, showScrollbars, totalWidth);
     }
     final dt = _buildDataTable(context, headerStyle, cellStyle, visible, false);
@@ -2037,140 +2134,70 @@ class _CustomDataTableState extends State<CustomDataTable> {
   }
 
   // ---------------------------------------------------------------------------
-  // Sticky header table
+  // Frozen / sticky table: special + frozen columns pinned left (sticky zone),
+  // then scrollable columns. The actions column is part of the zone.
   // ---------------------------------------------------------------------------
 
-  Widget _buildStickyTable(
-    BuildContext context,
-    double contentHeight,
-    TextStyle headerStyle,
-    TextStyle cellStyle,
-    List<TableColumn> visible,
-    bool showScrollbars,
-    double totalWidth,
-  ) {
-    final preset = _stylePreset;
-    final resolved = _resolvedStyle!;
-    final headerBg = resolved.headerBackgroundColor ?? Theme.of(context).colorScheme.surface;
-    final headerHeight = preset.headerHeight;
-
-    final headerTable = DataTable(
-      headingRowHeight: headerHeight,
-      dataRowMinHeight: preset.rowHeight,
-      dataRowMaxHeight: double.infinity,
-      headingRowColor: WidgetStateProperty.all(headerBg),
-      border: TableBorder(
-        bottom: preset.showHeaderBottomBorder
-            ? BorderSide(
-                color: resolved.headerBottomBorderColor, width: preset.headerBottomBorderWidth)
-            : BorderSide.none,
-      ),
-      columnSpacing: 0,
-      horizontalMargin: _horizontalMargin,
-      columns: visible.map((c) => _buildDataColumn(context, c, headerStyle)).toList(),
-      rows: const [],
-    );
-
-    final bodyTable = DataTable(
-      headingRowHeight: 0,
-      dataRowMinHeight: preset.rowHeight,
-      dataRowMaxHeight: double.infinity,
-      dataRowColor: WidgetStateProperty.resolveWith((_) => null),
-      border: preset.showRowSeparators
-          ? TableBorder(
-              bottom: BorderSide(color: resolved.separatorColor, width: preset.rowSeparatorWidth))
-          : const TableBorder(),
-      columnSpacing: 0,
-      horizontalMargin: _horizontalMargin,
-      columns:
-          visible.map((c) => _buildDataColumn(context, c, headerStyle, bodyOnly: true)).toList(),
-      rows: _buildRows(context, visible, cellStyle, false, paintLeadingAccent: true),
-    );
-
-    return Column(children: [
-      // Fixed header
-      SizedBox(
-        height: headerHeight,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: headerBg,
-            border: Border(
-              bottom: preset.showHeaderBottomBorder
-                  ? BorderSide(
-                      color: resolved.headerBottomBorderColor,
-                      width: preset.headerBottomBorderWidth)
-                  : BorderSide.none,
-            ),
+  /// Lays out the regions of a row (header, body row, footer) in one Row.
+  /// Visually: zone | scrollable. The regions are laid out in paint order
+  /// (scrollable, zone) and moved to their visual place with a transform, so
+  /// the left zone stays sticky above the scrolling strip and keeps correct
+  /// hit testing. Semantics are ordered zone, scrollable.
+  Widget _composeRow({
+    required ScrollController? controller,
+    Widget? zone,
+    double zoneW = 0,
+    Widget? scrollable,
+    double scrollW = 0,
+  }) {
+    Widget ordered(int rank, Widget w) => Semantics(
+          sortKey: OrdinalSortKey(rank.toDouble()),
+          explicitChildNodes: true,
+          child: w,
+        );
+    return Row(
+      textDirection: TextDirection.ltr,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (scrollable != null)
+          _StickyRegion(
+            controller: null,
+            width: scrollW,
+            baseDx: zoneW,
+            side: _StickySide.none,
+            child: ordered(1, scrollable),
           ),
-          child: _suppressScrollbar(
-            context,
-            SingleChildScrollView(
-              controller: _headerHorizontalScrollController ?? _horizontalScrollController,
-              scrollDirection: Axis.horizontal,
-              child: SizedBox(width: totalWidth, child: headerTable),
-            ),
+        if (zone != null)
+          _StickyRegion(
+            controller: controller,
+            width: zoneW,
+            baseDx: -scrollW,
+            side: _StickySide.start,
+            child: ordered(0, zone),
           ),
-        ),
-      ),
-      // Scrollable body
-      Expanded(
-        child: showScrollbars
-            ? _themedScrollbar(
-                context,
-                controller: _horizontalScrollController,
-                axis: Axis.horizontal,
-                child: _suppressScrollbar(
-                  context,
-                  SingleChildScrollView(
-                    controller: _horizontalScrollController,
-                    scrollDirection: Axis.horizontal,
-                    child: SizedBox(
-                      width: totalWidth,
-                      child: _themedScrollbar(
-                        context,
-                        controller: _verticalScrollController,
-                        axis: Axis.vertical,
-                        child: SizedBox(
-                          height: contentHeight - headerHeight,
-                          child: _suppressScrollbar(
-                            context,
-                            SingleChildScrollView(
-                              controller: _verticalScrollController,
-                              scrollDirection: Axis.vertical,
-                              child: SizedBox(width: totalWidth, child: bodyTable),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              )
-            : _suppressScrollbar(
-                context,
-                SingleChildScrollView(
-                  controller: _horizontalScrollController,
-                  scrollDirection: Axis.horizontal,
-                  child: SizedBox(
-                    width: totalWidth,
-                    child: SizedBox(
-                      height: contentHeight - headerHeight,
-                      child: SingleChildScrollView(
-                        controller: _verticalScrollController,
-                        scrollDirection: Axis.vertical,
-                        child: SizedBox(width: totalWidth, child: bodyTable),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-      ),
-    ]);
+      ],
+    );
   }
 
-  // ---------------------------------------------------------------------------
-  // Frozen columns table (special + frozen pinned left, scrollable body)
-  // ---------------------------------------------------------------------------
+  /// 1px right edge on the sticky zone (demo `.is-frozen-edge`).
+  Widget _withZoneEdge(Widget strip, bool show) {
+    if (!show) return strip;
+    return Stack(
+      fit: StackFit.passthrough,
+      children: [
+        strip,
+        Positioned(
+          right: 0,
+          top: 0,
+          bottom: 0,
+          width: 1,
+          child: IgnorePointer(
+            child: ColoredBox(color: Theme.of(context).colorScheme.outlineVariant),
+          ),
+        ),
+      ],
+    );
+  }
 
   Widget _buildFrozenTable(
     BuildContext context,
@@ -2181,82 +2208,72 @@ class _CustomDataTableState extends State<CustomDataTable> {
     bool showScrollbars,
     double totalWidth,
   ) {
-    final split = _splitColumns(visible);
-    final specialW = _sumWidths(split.special);
-    final frozenW = _sumWidths(split.frozen);
-    final scrollableW = _sumWidths(split.scrollable);
-    final hInset = _horizontalMargin;
+    return LayoutBuilder(
+      builder: (context, box) => _buildFrozenTableIn(context, box.maxWidth, contentHeight,
+          headerStyle, cellStyle, visible, showScrollbars, totalWidth),
+    );
+  }
 
-    if (split.special.isEmpty && split.frozen.isEmpty) {
-      final dt = _buildDataTable(context, headerStyle, cellStyle, visible, false);
-      return _wrapWithScrollbars(dt, contentHeight, showScrollbars, totalWidth);
-    }
+  Widget _buildFrozenTableIn(
+    BuildContext context,
+    double viewportWidth,
+    double contentHeight,
+    TextStyle headerStyle,
+    TextStyle cellStyle,
+    List<TableColumn> visible,
+    bool showScrollbars,
+    double totalWidth,
+  ) {
+    final split = _splitColumns(visible);
+    final zoneCols = <TableColumn>[...split.special, ...split.frozen];
+    final zoneW = _sumWidths(zoneCols);
+    final scrollW = _sumWidths(split.scrollable);
+    final innerTotalWidth = zoneW + scrollW;
+    final hasRightOfZone = split.scrollable.isNotEmpty;
 
     final preset = _stylePreset;
     final resolved = _resolvedStyle!;
-    final headerBg = resolved.headerBackgroundColor ?? Theme.of(context).colorScheme.surface;
+    final cs = Theme.of(context).colorScheme;
     final headerHeight = preset.headerHeight;
+    final headerSide = preset.showHeaderBottomBorder
+        ? BorderSide(color: resolved.headerBottomBorderColor, width: preset.headerBottomBorderWidth)
+        : BorderSide.none;
 
-    final sectionCount = (split.special.isNotEmpty ? 1 : 0) +
-        (split.frozen.isNotEmpty ? 1 : 0) +
-        (split.scrollable.isNotEmpty ? 1 : 0);
-    final innerTotalWidth = specialW + frozenW + scrollableW + sectionCount * 2 * hInset;
-
-    Widget buildSectionHeader(List<TableColumn> cols, bool showRightBorder) {
-      return SizedBox(
-        width: _sectionOuterWidth(_sumWidths(cols)),
+    Widget headerStrip(List<TableColumn> cols, double w) {
+      return Container(
+        width: w,
         height: headerHeight,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: headerBg,
-            border: Border(
-              bottom: preset.showHeaderBottomBorder
-                  ? BorderSide(
-                      color: resolved.headerBottomBorderColor,
-                      width: preset.headerBottomBorderWidth)
-                  : BorderSide.none,
-              right: showRightBorder
-                  ? BorderSide(color: resolved.separatorColor, width: preset.rowSeparatorWidth)
-                  : BorderSide.none,
-            ),
-          ),
-          child: Padding(
-            padding: EdgeInsets.symmetric(horizontal: hInset),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: cols.map((col) {
-                return SizedBox(
-                  width: _layoutWidth(col),
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: _buildHeaderLabel(context, col, headerStyle),
-                  ),
-                );
-              }).toList(),
-            ),
-          ),
+        color: resolved.headerOpaque,
+        foregroundDecoration: BoxDecoration(border: Border(bottom: headerSide)),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [for (final c in cols) _buildHeaderCell(context, c, headerStyle)],
         ),
       );
     }
 
-    return Column(children: [
+    final headerRow = _composeRow(
+      controller: _headerHorizontalScrollController,
+      zone: zoneCols.isEmpty
+          ? null
+          : _withZoneEdge(headerStrip(zoneCols, zoneW), hasRightOfZone),
+      zoneW: zoneW,
+      scrollable:
+          split.scrollable.isEmpty ? null : headerStrip(split.scrollable, scrollW),
+      scrollW: scrollW,
+    );
+
+    final body = _buildSyncedBody(
+        context, cellStyle, split, zoneW, scrollW, innerTotalWidth, viewportWidth);
+
+    final table = Column(children: [
       // Pinned header
       _suppressScrollbar(
         context,
         SingleChildScrollView(
           controller: _headerHorizontalScrollController,
           scrollDirection: Axis.horizontal,
-          child: SizedBox(
-            width: innerTotalWidth,
-            child: Row(children: [
-              if (split.special.isNotEmpty)
-                buildSectionHeader(
-                    split.special, split.frozen.isNotEmpty || split.scrollable.isNotEmpty),
-              if (split.frozen.isNotEmpty)
-                buildSectionHeader(split.frozen, split.scrollable.isNotEmpty),
-              if (split.scrollable.isNotEmpty) buildSectionHeader(split.scrollable, false),
-            ]),
-          ),
+          child: SizedBox(width: innerTotalWidth, height: headerHeight, child: headerRow),
         ),
       ),
       // Body
@@ -2277,21 +2294,7 @@ class _CustomDataTableState extends State<CustomDataTable> {
                         context,
                         controller: _verticalScrollController,
                         axis: Axis.vertical,
-                        child: SizedBox(
-                          height: contentHeight - headerHeight,
-                          child: _buildSyncedBody(
-                            context,
-                            cellStyle,
-                            split.special,
-                            split.frozen,
-                            split.scrollable,
-                            specialW,
-                            frozenW,
-                            scrollableW,
-                            hInset,
-                            innerTotalWidth,
-                          ),
-                        ),
+                        child: SizedBox(height: contentHeight - headerHeight, child: body),
                       ),
                     ),
                   ),
@@ -2304,80 +2307,69 @@ class _CustomDataTableState extends State<CustomDataTable> {
                   scrollDirection: Axis.horizontal,
                   child: SizedBox(
                     width: innerTotalWidth,
-                    child: SizedBox(
-                      height: contentHeight - headerHeight,
-                      child: _buildSyncedBody(
-                        context,
-                        cellStyle,
-                        split.special,
-                        split.frozen,
-                        split.scrollable,
-                        specialW,
-                        frozenW,
-                        scrollableW,
-                        hInset,
-                        innerTotalWidth,
-                      ),
-                    ),
+                    child: SizedBox(height: contentHeight - headerHeight, child: body),
                   ),
                 ),
               ),
       ),
     ]);
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        table,
+        // Header shadow while the body is scrolled (demo `.is-scrolled`).
+        Positioned(
+          top: headerHeight,
+          left: 0,
+          right: 0,
+          height: 7,
+          child: IgnorePointer(
+            child: ValueListenableBuilder<bool>(
+              valueListenable: _bodyScrolled,
+              builder: (_, scrolled, __) => AnimatedOpacity(
+                opacity: scrolled ? 1 : 0,
+                duration: const Duration(milliseconds: 150),
+                curve: Curves.ease,
+                // Demo: 1px outlineVariant line, then a faint (~5%) falloff.
+                child: Column(children: [
+                  SizedBox(height: 1, child: ColoredBox(color: cs.outlineVariant)),
+                  Expanded(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            cs.shadow.withValues(alpha: 0.05),
+                            cs.shadow.withValues(alpha: 0),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ]),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _buildSyncedBody(
     BuildContext context,
     TextStyle cellStyle,
-    List<TableColumn> special,
-    List<TableColumn> frozen,
-    List<TableColumn> scrollable,
-    double specialW,
-    double frozenW,
-    double scrollableW,
-    double hInset,
+    _ColumnSplit split,
+    double zoneW,
+    double scrollW,
     double totalRowWidth,
+    double viewportWidth,
   ) {
     final preset = _stylePreset;
     final resolved = _resolvedStyle!;
-
-    Border rowBorder(int index) {
-      if (!preset.showRowSeparators) return const Border();
-      final side = BorderSide(color: resolved.separatorColor, width: preset.rowSeparatorWidth);
-      if (index > 0 || preset.separatorOnFirstRow) return Border(top: side);
-      return const Border();
-    }
-
-    Widget sectionCells(List<TableColumn> cols, Map<String, dynamic> rowData, int index,
-        TextStyle style, RowFormattingRule? rule,
-        {Color? leadingAccent}) {
-      return Padding(
-        padding: EdgeInsets.symmetric(horizontal: hInset),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            for (var c = 0; c < cols.length; c++)
-              Builder(builder: (_) {
-                final col = cols[c];
-                final w = _layoutWidth(col);
-                final isControl =
-                    const ['_actions', '_checkbox', '_expand', '_rowNumber'].contains(col.key);
-                final inner = _buildCellChild(context, col, rowData, index, style, rule: rule);
-                return SizedBox(
-                  width: w,
-                  child: Align(
-                    alignment: isControl ? Alignment.center : Alignment.centerLeft,
-                    child: _wrapAccent(
-                      accent: c == 0 ? leadingAccent : null,
-                      child: inner,
-                    ),
-                  ),
-                );
-              }),
-          ],
-        ),
-      );
-    }
+    final zoneCols = <TableColumn>[...split.special, ...split.frozen];
+    final hasRightOfZone = split.scrollable.isNotEmpty;
 
     return ListView.builder(
       controller: _verticalScrollController,
@@ -2386,75 +2378,155 @@ class _CustomDataTableState extends State<CustomDataTable> {
         if (index >= _displayData.length) return const SizedBox.shrink();
         final rowData = _displayData[index];
         final rule = _matchFormattingRule(rowData, index);
-        final bgColor = _rowBgColor(context, index, rule);
         final style = _effectiveCellStyle(cellStyle, rule);
-        final border = rowBorder(index);
         final accent = widget.rowAccentBuilder?.call(context, index, rowData);
+        final selected = _selectedRows.contains(index);
+        final rowId = _rowId(rowData);
 
-        Widget sectionStrip(List<TableColumn> cols, double innerW,
-            {bool rightEdge = false, Color? leadingAccent}) {
-          final outerW = innerW + 2 * hInset;
-          return SizedBox(
-            width: outerW,
-            child: ClipRect(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: bgColor,
-                  border: rightEdge
-                      ? Border(
-                          top: border.top,
-                          right: BorderSide(
-                              color: resolved.separatorColor, width: preset.rowSeparatorWidth))
-                      : border,
+        // Separator is painted as a foreground overlay so row height math
+        // stays exactly `rowHeight`.
+        final foreground = preset.showRowSeparators
+            ? BoxDecoration(
+                border: Border(
+                  top: (index == 0 && preset.separatorOnFirstRow)
+                      ? BorderSide(
+                          color: resolved.separatorColor, width: snapHairline(context, preset.rowSeparatorWidth))
+                      : BorderSide.none,
+                  bottom: BorderSide(
+                      color: resolved.separatorColor, width: snapHairline(context, preset.rowSeparatorWidth)),
                 ),
-                child: sectionCells(cols, rowData, index, style, rule,
-                    leadingAccent: leadingAccent),
+              )
+            : null;
+
+        Widget buildMain(bool hovered) {
+          final bg = _rowBackground(context, index, rule,
+              selected: selected, hovered: hovered, accent: accent);
+
+          Widget strip(List<TableColumn> cols, double w) {
+            return AnimatedContainer(
+              duration: const Duration(milliseconds: 120),
+              curve: Curves.ease,
+              width: w,
+              color: bg,
+              foregroundDecoration: foreground,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  for (final col in cols)
+                    _buildCellChild(context, col, rowData, index, style,
+                        rule: rule, rowHovered: hovered),
+                ],
+              ),
+            );
+          }
+
+          return ConstrainedBox(
+            constraints: BoxConstraints(minHeight: preset.rowHeight),
+            child: IntrinsicHeight(
+              child: _composeRow(
+                controller: _horizontalScrollController,
+                zone: zoneCols.isEmpty
+                    ? null
+                    : _withZoneEdge(strip(zoneCols, zoneW), hasRightOfZone),
+                zoneW: zoneW,
+                scrollable:
+                    split.scrollable.isEmpty ? null : strip(split.scrollable, scrollW),
+                scrollW: scrollW,
               ),
             ),
           );
         }
 
-        final mainRow = ConstrainedBox(
-          constraints: BoxConstraints(minHeight: preset.rowHeight),
-          child: IntrinsicHeight(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (special.isNotEmpty)
-                  sectionStrip(special, specialW, leadingAccent: accent),
-                if (frozen.isNotEmpty)
-                  sectionStrip(frozen, frozenW,
-                      rightEdge: scrollable.isNotEmpty,
-                      leadingAccent: special.isEmpty ? accent : null),
-                if (scrollable.isNotEmpty)
-                  sectionStrip(scrollable, scrollableW,
-                      leadingAccent:
-                          special.isEmpty && frozen.isEmpty ? accent : null),
-              ],
-            ),
-          ),
-        );
-
         Widget? expandedPanel;
-        if (widget.expandedRowBuilder != null && _expandedRows.contains(index)) {
-          expandedPanel = Container(
-            width: totalRowWidth,
-            padding: const EdgeInsets.all(16),
-            color: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: 0.30),
+        if (widget.expandedRowBuilder != null && _expandedRowIds.contains(rowId)) {
+          expandedPanel = CdtExpandedRowShell(
+            key: ValueKey('exp_$rowId'),
+            rowId: rowId,
+            horizontalController: _horizontalScrollController,
+            totalRowWidth: totalRowWidth,
+            viewportWidth: viewportWidth,
+            frozenZoneWidth: zoneW,
+            horizontalInset: _padH,
+            resolved: resolved,
+            layout: widget.expandedRowLayout,
+            accent: accent,
+            isMobile: MediaQuery.sizeOf(context).width < 768,
+            revealOnMount: _revealRowId == rowId,
+            verticalController: _verticalScrollController,
+            onRevealed: () => _revealRowId = null,
             child: widget.expandedRowBuilder!(context, index, rowData),
           );
         }
 
-        return Column(
+        final group = Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            mainRow,
+            Semantics(
+              selected: selected,
+              child: _HoverBuilder(builder: (ctx, hovered) => buildMain(hovered)),
+            ),
             if (expandedPanel != null) expandedPanel,
+          ],
+        );
+
+        if (accent == null) return group;
+        // 3px severity bar: overlay (no layout shift), pinned with the sticky
+        // zone and spanning the expanded panel as well.
+        return Stack(
+          clipBehavior: Clip.none,
+          children: [
+            group,
+            Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              width: 3,
+              child: IgnorePointer(
+                child: _StickyZone(
+                  controller: _horizontalScrollController,
+                  zoneWidth: zoneW,
+                  child: ColoredBox(color: accent),
+                ),
+              ),
+            ),
           ],
         );
       },
     );
+  }
+
+  /// Opaque row background. Precedence (demo `rowBgVar` + hover): selected >
+  /// critical (accent) > consumer colour > hover > stripe > surface.
+  Color _rowBackground(
+    BuildContext context,
+    int index,
+    RowFormattingRule? rule, {
+    required bool selected,
+    required bool hovered,
+    Color? accent,
+  }) {
+    final r = _resolvedStyle!;
+    final surface = r.surfaceColor;
+    Color? base = rule?.backgroundColor;
+    base ??= widget.rowColorBuilder?.call(context, index);
+    final flatBase = base == null ? null : Color.alphaBlend(base, surface);
+
+    if (selected) {
+      if (hovered) return r.hoverOnSelectionOpaque;
+      final tint = r.selectionBackgroundColor;
+      if (flatBase != null && tint != null) return Color.alphaBlend(tint, flatBase);
+      return r.selectionOpaque;
+    }
+    if (accent != null) {
+      return hovered ? r.criticalHoverFlat(accent) : r.criticalFlat(accent);
+    }
+    if (flatBase != null) {
+      return hovered ? Color.alphaBlend(r.hoverTint, flatBase) : flatBase;
+    }
+    if (hovered) return r.hoverOpaque;
+    if (_stylePreset.stripedRows && index.isOdd) return r.stripeOpaque;
+    return surface;
   }
 
   // ---------------------------------------------------------------------------
@@ -2513,7 +2585,7 @@ class _CustomDataTableState extends State<CustomDataTable> {
   ) {
     final preset = _stylePreset;
     final resolved = _resolvedStyle!;
-    final headerBg = resolved.headerBackgroundColor ?? Theme.of(context).colorScheme.surface;
+    final headerBg = resolved.headerOpaque;
 
     return DataTable(
       headingRowHeight: preset.headerHeight,
@@ -2527,7 +2599,7 @@ class _CustomDataTableState extends State<CustomDataTable> {
                 color: resolved.headerBottomBorderColor, width: preset.headerBottomBorderWidth)
             : BorderSide.none,
         right: isFrozen
-            ? BorderSide(color: resolved.separatorColor, width: preset.rowSeparatorWidth)
+            ? BorderSide(color: resolved.separatorColor, width: snapHairline(context, preset.rowSeparatorWidth))
             : BorderSide.none,
       ),
       columnSpacing: 0,
@@ -2545,8 +2617,7 @@ class _CustomDataTableState extends State<CustomDataTable> {
   }) {
     final width = _layoutWidth(col);
     if (bodyOnly) {
-      final onSort = col.sortable &&
-              !const ['_actions', '_checkbox', '_expand', '_rowNumber'].contains(col.key)
+      final onSort = col.sortable && !_systemKeys.contains(col.key)
           ? (int _, bool __) => _onHeaderTap(_columns.indexOf(col))
           : null;
       return DataColumn(
@@ -2555,26 +2626,202 @@ class _CustomDataTableState extends State<CustomDataTable> {
       );
     }
     return DataColumn(
-      label: SizedBox(width: width, child: _buildHeaderLabel(context, col, headerStyle)),
-      onSort: col.sortable &&
-              !const ['_actions', '_checkbox', '_expand', '_rowNumber'].contains(col.key)
+      label: _buildHeaderCell(context, col, headerStyle),
+      onSort: col.sortable && !_systemKeys.contains(col.key)
           ? (int _, bool __) => _onHeaderTap(_columns.indexOf(col))
           : null,
     );
   }
 
-  Widget _buildHeaderLabel(BuildContext context, TableColumn col, TextStyle headerStyle) {
-    if (col.key == '_actions') {
-      return Text(
-        _formatHeader(col.header),
-        style: headerStyle,
-        softWrap: true,
-        maxLines: 2,
-        overflow: TextOverflow.visible,
-        textAlign: col.alignment ?? TextAlign.left,
+  /// One header cell: fixed width (declared width + padding), padded content,
+  /// resize handle and reorder drop indicators. Shared by every render path.
+  Widget _buildHeaderCell(BuildContext context, TableColumn col, TextStyle headerStyle) {
+    final width = _layoutWidth(col);
+    final height = _stylePreset.headerHeight;
+    final padH = _cellPadH(col);
+
+    if (_systemKeys.contains(col.key)) {
+      return SizedBox(
+        width: width,
+        height: height,
+        child: _buildHeaderLabel(context, col, headerStyle),
       );
     }
 
+    final cs = Theme.of(context).colorScheme;
+    final canReorder = widget.enableColumnReordering;
+
+    Widget frame(bool hovered, List<String> candidates) {
+      Widget cell = Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Positioned.fill(
+            child: Padding(
+              padding: EdgeInsets.symmetric(horizontal: padH),
+              child: _buildHeaderLabel(context, col, headerStyle, hovered: hovered),
+            ),
+          ),
+          if (candidates.isNotEmpty)
+            Positioned(
+              top: 0,
+              bottom: 0,
+              left: _dropBefore(candidates.first, col.key) ? 0 : null,
+              right: _dropBefore(candidates.first, col.key) ? null : 0,
+              width: 3,
+              child: IgnorePointer(child: ColoredBox(color: cs.primary)),
+            ),
+          if (widget.enableColumnResizing) _buildResizeHandle(context, col, padH),
+        ],
+      );
+      if (_draggingColumnKey == col.key) cell = Opacity(opacity: 0.4, child: cell);
+      return SizedBox(width: width, height: height, child: cell);
+    }
+
+    return _HoverBuilder(
+      builder: (ctx, hovered) {
+        if (!canReorder) return frame(hovered, const []);
+        return DragTarget<String>(
+          onWillAcceptWithDetails: (d) => d.data != col.key,
+          onAcceptWithDetails: (details) {
+            if (details.data != col.key) _onColumnReorder(details.data, col.key);
+          },
+          builder: (ctx, candidate, _) =>
+              frame(hovered, [for (final c in candidate) if (c != null) c]),
+        );
+      },
+    );
+  }
+
+  /// True when dropping [dragged] onto [target] moves it before the target.
+  bool _dropBefore(String dragged, String target) {
+    final di = _columnOrder.indexOf(_columns.indexWhere((c) => c.key == dragged));
+    final ti = _columnOrder.indexOf(_columns.indexWhere((c) => c.key == target));
+    return di > ti;
+  }
+
+  /// Declared width for a drag of [delta] px so that the column edge follows
+  /// the pointer 1:1 even while the stretch bonus (which shrinks as the
+  /// columns grow) is active.
+  double _resizedWidthFor(double delta) {
+    final start = _resizeStartWidth!;
+    final bonus = _resizeStartBonus ?? 0.0;
+    if (bonus <= 0) return start + delta;
+    final n = _visibleColumns.where((c) => !_stretchSkipKeys.contains(c.key)).length;
+    if (n > 1 && delta < bonus * (n - 1)) return start + delta * n / (n - 1);
+    return start + bonus + delta;
+  }
+
+  Widget _buildResizeHandle(BuildContext context, TableColumn col, double padH) {
+    final cs = Theme.of(context).colorScheme;
+    // Demo geometry: the 8px hit area is centred on the padded content edge,
+    // i.e. padH px left of the column border.
+    return Positioned(
+      right: math.max(0.0, padH - 4),
+      top: 0,
+      bottom: 0,
+      width: 8,
+      child: _HoverBuilder(
+        cursor: SystemMouseCursors.resizeColumn,
+        builder: (ctx, hovered) => GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onHorizontalDragStart: (d) {
+            setState(() {
+              _resizingColumnKey = col.key;
+              _resizeStartX = d.globalPosition.dx;
+              // Declared (content) width, without the cell padding and
+              // without the stretch bonus (re-derived on every frame).
+              _resizeStartBonus = _stretchSkipKeys.contains(col.key) ? 0.0 : _stretchBonus;
+              _resizeStartWidth =
+                  _layoutWidth(col) - 2 * _cellPadH(col) - _resizeStartBonus!;
+            });
+          },
+          onHorizontalDragUpdate: (d) {
+            if (_resizingColumnKey == col.key && _resizeStartX != null) {
+              final delta = d.globalPosition.dx - _resizeStartX!;
+              setState(() {
+                _resizedWidths[col.key] = _resizedWidthFor(delta).clamp(50.0, 500.0);
+                resolvedWidths = _resolveColumnWidths(context);
+                totalTableWidth = resolvedWidths.fold<double>(0.0, (s, w) => s + w);
+              });
+            }
+          },
+          onHorizontalDragEnd: (_) {
+            setState(() {
+              _resizingColumnKey = null;
+              _resizeStartX = null;
+              _resizeStartWidth = null;
+              _resizeStartBonus = null;
+              _savePreferences();
+            });
+          },
+          child: Stack(
+            children: [
+              Positioned(
+                right: 3,
+                top: 4,
+                bottom: 4,
+                width: 2,
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 100),
+                  decoration: BoxDecoration(
+                    color: (hovered || _resizingColumnKey == col.key)
+                        ? cs.primary
+                        : Colors.transparent,
+                    borderRadius: BorderRadius.circular(1),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 14px tri-state checkbox (header + rows).
+  Widget _cdtCheckbox({
+    required bool? value,
+    required bool tristate,
+    required ValueChanged<bool?> onChanged,
+    required String semanticLabel,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    return SizedBox(
+      width: 14,
+      height: 14,
+      child: OverflowBox(
+        minWidth: 18,
+        maxWidth: 18,
+        minHeight: 18,
+        maxHeight: 18,
+        child: Transform.scale(
+        scale: 14 / 18,
+        child: Semantics(
+          label: semanticLabel,
+          child: Checkbox(
+          value: value,
+          tristate: tristate,
+          onChanged: onChanged,
+          activeColor: cs.primary,
+          visualDensity: VisualDensity.compact,
+          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(3)),
+          side: WidgetStateBorderSide.resolveWith((states) => BorderSide(
+              color: states.contains(WidgetState.selected) ? cs.primary : cs.onSurfaceVariant,
+              width: 1.5)),
+          ),
+        ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeaderLabel(
+    BuildContext context,
+    TableColumn col,
+    TextStyle headerStyle, {
+    bool hovered = false,
+  }) {
     if (col.key == '_checkbox') {
       bool? val;
       if (_displayData.isEmpty) {
@@ -2587,8 +2834,46 @@ class _CustomDataTableState extends State<CustomDataTable> {
         val = null;
       }
       return widget.showSelectAllCheckbox
-          ? Checkbox(value: val, tristate: true, onChanged: _onSelectAllChanged)
+          ? Align(
+              alignment: Alignment.centerLeft,
+              child: Padding(
+                padding: const EdgeInsets.only(left: _kCheckboxInset),
+                child: _cdtCheckbox(
+                    value: val,
+                    tristate: true,
+                    onChanged: _onSelectAllChanged,
+                    semanticLabel: widget.selectAllLabel ?? 'Select all'),
+              ),
+            )
           : const SizedBox.shrink();
+    }
+
+    final cs = Theme.of(context).colorScheme;
+    final preset = _stylePreset;
+    final resolved = _resolvedStyle!;
+
+    if (_systemKeys.contains(col.key)) {
+      // _actions / _rowNumber / _expand headers: single centred line.
+      final sysText = _formatHeader(col.header);
+      final sysLabel = Text(
+        sysText,
+        style: headerStyle,
+        maxLines: 1,
+        softWrap: false,
+        overflow: TextOverflow.ellipsis,
+        textAlign: col.key == '_rowNumber' ? TextAlign.left : TextAlign.center,
+      );
+      final sysChild = sysText.isEmpty ? sysLabel : Tooltip(message: sysText, child: sysLabel);
+      if (col.key == '_rowNumber') {
+        return Align(
+          alignment: Alignment.centerLeft,
+          child: Padding(
+            padding: const EdgeInsets.only(left: _kRowNumberInset),
+            child: sysChild,
+          ),
+        );
+      }
+      return Center(child: sysChild);
     }
 
     SortConfig? sortCfg;
@@ -2604,158 +2889,184 @@ class _CustomDataTableState extends State<CustomDataTable> {
     final filterOptions = _filterOptionsForColumn(col.key);
     final hasFilter = filterOptions.isNotEmpty;
     final isFiltered = _columnFilters.containsKey(col.key) && _columnFilters[col.key] != null;
-    final canFreeze = widget.enableRuntimeFreeze &&
-        !const ['_actions', '_checkbox', '_expand', '_rowNumber'].contains(col.key);
-    final canReorder = widget.enableColumnReordering &&
-        !const ['_actions', '_checkbox', '_expand', '_rowNumber'].contains(col.key);
-    final currentWidth = _layoutWidth(col);
+    final canFreeze = widget.enableRuntimeFreeze;
+    final canReorder = widget.enableColumnReordering;
+    final isFrozenCol = _runtimeFrozenColumns.contains(col.key);
+    final canSort = col.sortable && widget.enableSorting;
+    final headerText = _formatHeader(col.header);
+    final dim = preset.dimHeaderIconsUntilHover && !hovered;
 
-    final content = Row(
+    Widget dimmed(bool active, Widget w) => AnimatedOpacity(
+          opacity: (dim && !active) ? 0.45 : 1,
+          duration: const Duration(milliseconds: 120),
+          child: w,
+        );
+
+    Widget label = Tooltip(
+      message: headerText,
+      child: Text(
+        headerText,
+        style: headerStyle,
+        maxLines: 1,
+        softWrap: false,
+        overflow: TextOverflow.ellipsis,
+        textAlign: col.alignment ?? TextAlign.left,
+      ),
+    );
+
+    Widget? sortIcon;
+    if (col.sortable && isSorted) {
+      final showPriority = widget.enableMultiSort && _sortConfigs.length > 1 && sortCfg != null;
+      sortIcon = Row(mainAxisSize: MainAxisSize.min, children: [
+        TableSortGlyph.sorted(ascending: ascending, color: cs.primary),
+        if (showPriority)
+          Text('${sortCfg.priority + 1}',
+              style: TextStyle(
+                  fontSize: 11, height: 1, fontWeight: FontWeight.w700, color: cs.primary)),
+      ]);
+    } else if (canSort) {
+      sortIcon = dimmed(
+          false,
+          TableSortGlyph.unsorted(color: resolved.iconFaint));
+    }
+
+    Widget labelAndSort = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        // Drag handle
-        if (canReorder)
-          Draggable<String>(
-            data: col.key,
-            feedback: Material(
-              elevation: 8,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                decoration: BoxDecoration(
-                  color: Theme.of(context).colorScheme.primaryContainer,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Text(_formatHeader(col.header), style: headerStyle),
-              ),
-            ),
-            childWhenDragging: Opacity(
-              opacity: 0.3,
-              child: Icon(Icons.drag_handle, size: 20, color: Colors.grey),
-            ),
-            child: Tooltip(
-              message: 'Drag to reorder',
-              child: MouseRegion(
-                cursor: SystemMouseCursors.grab,
-                child: Icon(Icons.drag_handle,
-                    size: 20,
-                    color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.5)),
-              ),
-            ),
-          ),
-        if (canReorder) const SizedBox(width: 4),
-        Flexible(
-          child: DragTarget<String>(
-            onAcceptWithDetails: (details) {
-              if (details.data != col.key && canReorder) {
-                _onColumnReorder(details.data, col.key);
-              }
-            },
-            builder: (ctx, candidate, _) => Text(
-              _formatHeader(col.header),
-              style: headerStyle,
-              softWrap: true,
-              maxLines: 2,
-              overflow: TextOverflow.visible,
-              textAlign: col.alignment ?? TextAlign.left,
-            ),
-          ),
-        ),
-        if (col.sortable && isSorted) ...[
-          const SizedBox(width: 4),
-          Icon(
-            ascending ? Icons.arrow_drop_up : Icons.arrow_drop_down,
-            size: 16,
-            color: Theme.of(context).colorScheme.primary,
-          ),
-        ] else if (col.sortable && widget.enableSorting) ...[
-          const SizedBox(width: 4),
-          const Icon(Icons.swap_vert, size: 16, color: Colors.grey),
-        ],
-        if (hasFilter || canFreeze) ...[
-          const SizedBox(width: 4),
-          Builder(
-            builder: (btnCtx) => PopupMenuButton<dynamic>(
-              icon: Row(mainAxisSize: MainAxisSize.min, children: [
-                if (hasFilter)
-                  Icon(
-                    isFiltered ? Icons.filter_alt : Icons.filter_alt_outlined,
-                    size: 16,
-                    color: isFiltered ? Theme.of(context).colorScheme.primary : Colors.grey,
-                  ),
-                if (canFreeze) ...[
-                  if (hasFilter) const SizedBox(width: 2),
-                  Icon(
-                    _runtimeFrozenColumns.contains(col.key) ? Icons.lock : Icons.lock_open,
-                    size: 16,
-                    color: _runtimeFrozenColumns.contains(col.key)
-                        ? Theme.of(context).colorScheme.primary
-                        : Colors.grey,
-                  ),
-                ],
-              ]),
-              tooltip: 'Column Options',
-              padding: EdgeInsets.zero,
-              iconSize: 16,
-              itemBuilder: (_) => _buildColumnMenuItems(context, col),
-              onSelected: (val) {
-                if (val == 'toggle_freeze') {
-                  _onColumnFreezeToggled(col.key);
-                } else if (val == 'open_filter') {
-                  _showFilterMenu(context, col, btnCtx);
-                }
-              },
-            ),
-          ),
+        Flexible(child: label),
+        if (sortIcon != null) ...[const SizedBox(width: 5), sortIcon],
+        if (isFrozenCol) ...[
+          const SizedBox(width: 5),
+          Icon(Icons.lock, size: 14, color: cs.primary),
         ],
       ],
     );
-
-    if (!widget.enableColumnResizing) return content;
-
-    return Stack(children: [
-      content,
-      Positioned(
-        right: 0,
-        top: 0,
-        bottom: 0,
-        width: 4,
+    if (canSort) {
+      labelAndSort = Semantics(
+        button: true,
+        label: headerText,
+        value: isSorted ? (ascending ? 'sorted ascending' : 'sorted descending') : null,
+        onTap: () => _onHeaderTap(_columns.indexOf(col)),
+        excludeSemantics: true,
         child: MouseRegion(
-          cursor: SystemMouseCursors.resizeColumn,
+          cursor: SystemMouseCursors.click,
           child: GestureDetector(
-            onHorizontalDragStart: (d) {
-              setState(() {
-                _resizingColumnKey = col.key;
-                _resizeStartX = d.globalPosition.dx;
-                _resizeStartWidth = currentWidth;
-              });
-            },
-            onHorizontalDragUpdate: (d) {
-              if (_resizingColumnKey == col.key && _resizeStartX != null) {
-                final delta = d.globalPosition.dx - _resizeStartX!;
-                setState(() {
-                  _resizedWidths[col.key] = (_resizeStartWidth! + delta).clamp(50.0, 500.0);
-                  resolvedWidths = _resolveColumnWidths(context);
-                  totalTableWidth = resolvedWidths.fold<double>(0.0, (s, w) => s + w);
-                });
-              }
-            },
-            onHorizontalDragEnd: (_) {
-              setState(() {
-                _resizingColumnKey = null;
-                _resizeStartX = null;
-                _resizeStartWidth = null;
-                _savePreferences();
-              });
-            },
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _onHeaderTap(_columns.indexOf(col)),
+            child: labelAndSort,
+          ),
+        ),
+      );
+    }
+
+    final parts = <Widget>[
+      if (canReorder)
+        Draggable<String>(
+          data: col.key,
+          onDragStarted: () => setState(() => _draggingColumnKey = col.key),
+          onDragEnd: (_) {
+            if (mounted) setState(() => _draggingColumnKey = null);
+          },
+          feedback: Material(
+            elevation: 8,
+            borderRadius: BorderRadius.circular(8),
             child: Container(
-              color: _resizingColumnKey == col.key
-                  ? Theme.of(context).colorScheme.primary.withValues(alpha: 0.3)
-                  : Colors.transparent,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: cs.primaryContainer,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(headerText, style: headerStyle),
+            ),
+          ),
+          child: Tooltip(
+            message: 'Drag to reorder',
+            child: MouseRegion(
+              cursor: SystemMouseCursors.grab,
+              child: dimmed(
+                false,
+                SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: Icon(Icons.drag_indicator, size: 16, color: resolved.iconFaint),
+                ),
+              ),
             ),
           ),
         ),
-      ),
-    ]);
+      Flexible(child: labelAndSort),
+      if (hasFilter || canFreeze)
+        TablePopoverTrigger(
+          controller: _popover,
+          id: 'col:${col.key}',
+          minWidth: hasFilter ? 220 : 0,
+          semanticLabel: 'Column Options',
+          popoverBuilder: (_) => ColumnFilterPopoverContent(
+            options: _filterOptionsForColumn(col.key),
+            activeValue: _columnFilters[col.key],
+            canFreeze: canFreeze,
+            frozen: _runtimeFrozenColumns.contains(col.key),
+            style: resolved,
+            onSelectOption: (opt) => _onColumnFilterChanged(col.key, opt),
+            onClear: () => _onColumnFilterChanged(col.key, null),
+            onToggleFreeze: () {
+              _onColumnFreezeToggled(col.key);
+              _popover.markDirty();
+            },
+          ),
+          builder: (btnCtx, isOpen, toggle, focusNode) => Tooltip(
+            message: 'Column Options',
+            child: Semantics(
+              button: true,
+              expanded: isOpen,
+              label: 'Column Options',
+              excludeSemantics: true,
+              onTap: toggle,
+              child: InkWell(
+                focusNode: focusNode,
+                onTap: toggle,
+                borderRadius: BorderRadius.circular(6),
+                hoverColor: resolved.hoverTint,
+                highlightColor: Colors.transparent,
+                splashColor: Colors.transparent,
+                splashFactory: NoSplash.splashFactory,
+                child: SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: Center(
+                    child: dimmed(
+                      isFiltered,
+                      Icon(
+                        hasFilter
+                            ? (isFiltered ? Icons.filter_alt : Icons.filter_alt_outlined)
+                            : Icons.lock_open,
+                        size: 16,
+                        color: isFiltered ? cs.primary : resolved.iconFaint,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+    ];
+
+    final spaced = <Widget>[];
+    for (var i = 0; i < parts.length; i++) {
+      if (i > 0) spaced.add(const SizedBox(width: 5));
+      spaced.add(parts[i]);
+    }
+
+    final alignment = col.alignment;
+    final boxAlign = (alignment == TextAlign.right || alignment == TextAlign.end)
+        ? Alignment.centerRight
+        : (alignment == TextAlign.center ? Alignment.center : Alignment.centerLeft);
+
+    return Align(
+      alignment: boxAlign,
+      child: Row(mainAxisSize: MainAxisSize.min, children: spaced),
+    );
   }
 
   List<DataRow> _buildRows(
@@ -2770,11 +3081,12 @@ class _CustomDataTableState extends State<CustomDataTable> {
     for (int i = 0; i < _displayData.length; i++) {
       final rowData = _displayData[i];
       final rule = _matchFormattingRule(rowData, i);
-      final bg = _rowBgColor(context, i, rule);
       final style = _effectiveCellStyle(cellStyle, rule);
       final accent = paintLeadingAccent
           ? widget.rowAccentBuilder?.call(context, i, rowData)
           : null;
+      final bg = _rowBackground(context, i, rule,
+          selected: _selectedRows.contains(i), hovered: false, accent: accent);
 
       rows.add(DataRow(
         key: ValueKey('row_${_rowId(rowData)}'),
@@ -2784,26 +3096,30 @@ class _CustomDataTableState extends State<CustomDataTable> {
             DataCell(
               _wrapAccent(
                 accent: c == 0 ? accent : null,
-                child: _buildCellChild(context, cols[c], rowData, i, style, rule: rule),
+                child: _buildCellChild(context, cols[c], rowData, i, style,
+                    rule: rule, wireTap: false),
               ),
               onTap: cols[c].clickable
                   ? () => widget.onCellTap
-                      ?.call(context, i, _columns.indexOf(cols[c]), rowData[cols[c].key])
+                      ?.call(context, i, _userColumnIndex(cols[c]), rowData[cols[c].key])
                   : null,
             ),
         ],
       ));
 
-      if (widget.expandedRowBuilder != null && _expandedRows.contains(i)) {
+      if (widget.expandedRowBuilder != null && _expandedRowIds.contains(_rowId(rowData))) {
         final expanded = widget.expandedRowBuilder!(context, i, rowData);
+        final rid = _rowId(rowData);
         rows.add(DataRow(
-          key: ValueKey('row_${_rowId(rowData)}_exp'),
-          color: WidgetStateProperty.all(
-              Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: 0.3)),
+          key: ValueKey('row_${rid}_exp'),
+          color: WidgetStateProperty.all(_resolvedStyle!.surfaceHighOpaque),
           cells: [
             DataCell(SizedBox(
               width: _sumWidths(cols),
-              child: Padding(padding: const EdgeInsets.all(16), child: expanded),
+              child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: _padH, vertical: 14),
+                child: expanded,
+              ),
             )),
             ...cols.skip(1).map((_) => const DataCell(SizedBox.shrink())),
           ],
@@ -2813,19 +3129,51 @@ class _CustomDataTableState extends State<CustomDataTable> {
     return rows;
   }
 
+  /// DataTable-path severity bar: 3px overlay on the first cell (no layout
+  /// shift). The frozen/sticky path draws its own pinned bar.
   Widget _wrapAccent({required Color? accent, required Widget child}) {
     if (accent == null) return child;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        border: Border(left: BorderSide(color: accent, width: 4)),
-      ),
-      child: child,
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        child,
+        Positioned(
+          left: 0,
+          top: 0,
+          bottom: 0,
+          width: 3,
+          child: IgnorePointer(child: ColoredBox(color: accent)),
+        ),
+      ],
     );
   }
 
   // ---------------------------------------------------------------------------
   // Cell building
   // ---------------------------------------------------------------------------
+
+  Widget _buildExpandChevron(BuildContext context, int index, bool expanded) {
+    final resolved = _resolvedStyle!;
+    final rowId = _rowId(_displayData[index]);
+    return Center(
+      child: CdtExpandChevron(
+        open: expanded,
+        hoverColor: resolved.hoverTint,
+        iconColor: resolved.iconMuted,
+        semanticLabel: widget.expandChevronLabelBuilder
+                ?.call(index, _displayData[index]) ??
+            'Row details',
+        onPressed: () => setState(() {
+          if (expanded) {
+            _expandedRowIds.remove(rowId);
+          } else {
+            _expandedRowIds.add(rowId);
+            _revealRowId = rowId;
+          }
+        }),
+      ),
+    );
+  }
 
   Widget _buildCellChild(
     BuildContext context,
@@ -2834,47 +3182,84 @@ class _CustomDataTableState extends State<CustomDataTable> {
     int index,
     TextStyle cellStyle, {
     RowFormattingRule? rule,
+    bool wireTap = true,
+    bool rowHovered = false,
   }) {
     final rowId = _rowId(rowData);
+    final cs = Theme.of(context).colorScheme;
+    final resolved = _resolvedStyle!;
+    final isSystem = _systemKeys.contains(col.key);
+    final align = col.alignment;
+    final isRight = align == TextAlign.right || align == TextAlign.end;
+    final leftSystem = col.key == '_checkbox' || col.key == '_rowNumber';
+    final boxAlign = leftSystem
+        ? Alignment.centerLeft
+        : isSystem
+        ? Alignment.center
+        : (isRight
+            ? Alignment.centerRight
+            : (align == TextAlign.center ? Alignment.center : Alignment.centerLeft));
+
+    Widget shell(String keySuffix, Widget content, {bool wrap = false}) {
+      Widget cell = SizedBox(
+        width: _layoutWidth(col),
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: _cellPadH(col),
+            vertical: wrap ? _stylePreset.cellVerticalPadding / 2 : 0,
+          ),
+          child: Align(
+            alignment: boxAlign,
+            child: leftSystem
+                ? Padding(
+                    padding: EdgeInsets.only(
+                        left: col.key == '_checkbox' ? _kCheckboxInset : _kRowNumberInset),
+                    child: content,
+                  )
+                : content,
+          ),
+        ),
+      );
+      if (wireTap && !isSystem && col.clickable) {
+        cell = MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => widget.onCellTap
+                ?.call(context, index, _userColumnIndex(col), rowData[col.key]),
+            child: cell,
+          ),
+        );
+      }
+      return KeyedSubtree(key: ValueKey('cell_${rowId}_$keySuffix'), child: cell);
+    }
 
     if (col.key == '_actions') {
-      return KeyedSubtree(
-        key: ValueKey('cell_${rowId}_actions'),
-        child: _buildActionsCell(context, rowData, index),
-      );
+      return shell('actions', _buildActionsCell(context, rowData, index, rowHovered));
     }
 
     if (col.key == '_expand') {
-      final expanded = _expandedRows.contains(index);
-      return KeyedSubtree(
-        key: ValueKey('cell_${rowId}_expand'),
-        child: IconButton(
-          icon: Icon(expanded ? Icons.expand_less : Icons.expand_more),
-          onPressed: () => setState(() {
-            if (expanded) {
-              _expandedRows.remove(index);
-            } else {
-              _expandedRows.add(index);
-            }
-          }),
-        ),
-      );
+      return shell('expand', _buildExpandChevron(context, index, _expandedRowIds.contains(rowId)));
     }
 
     if (col.key == '_rowNumber') {
       final num = (widget.currentPage - 1) * widget.perPage + index + 1;
-      return KeyedSubtree(
-        key: ValueKey('cell_${rowId}_rn'),
-        child: Text('$num', style: cellStyle, textAlign: TextAlign.center),
+      return shell(
+        'rn',
+        Text('$num',
+            style: cellStyle.copyWith(color: resolved.iconFaint),
+            textAlign: TextAlign.left),
       );
     }
 
     if (col.key == '_checkbox') {
-      return KeyedSubtree(
-        key: ValueKey('cell_${rowId}_cb'),
-        child: Checkbox(
+      return shell(
+        'cb',
+        _cdtCheckbox(
           value: _selectedRows.contains(index),
+          tristate: false,
           onChanged: (v) => _onRowSelectionChanged(index, v),
+          semanticLabel: widget.selectRowLabel ?? 'Select row',
         ),
       );
     }
@@ -2888,6 +3273,10 @@ class _CustomDataTableState extends State<CustomDataTable> {
     Widget content;
 
     if (isEditing && _editingController != null && _editingFocusNode != null) {
+      final editBorder = OutlineInputBorder(
+        borderRadius: BorderRadius.circular(5),
+        borderSide: BorderSide(color: cs.primary, width: 1),
+      );
       content = Focus(
         onKeyEvent: (_, event) {
           if (event is KeyDownEvent) {
@@ -2903,19 +3292,22 @@ class _CustomDataTableState extends State<CustomDataTable> {
           }
           return KeyEventResult.ignored;
         },
-        child: TextField(
-          controller: _editingController,
-          focusNode: _editingFocusNode,
-          style: cellStyle,
-          textAlign: col.alignment ?? TextAlign.left,
-          decoration: InputDecoration(
-            isDense: true,
-            contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            border: OutlineInputBorder(
-              borderSide: BorderSide(color: Theme.of(context).colorScheme.primary),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 26),
+          child: TextField(
+            controller: _editingController,
+            focusNode: _editingFocusNode,
+            style: cellStyle,
+            textAlign: col.alignment ?? TextAlign.left,
+            decoration: InputDecoration(
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+              enabledBorder: editBorder,
+              focusedBorder: editBorder,
+              border: editBorder,
             ),
+            onSubmitted: (_) => _saveEdit(index, col.key, value),
           ),
-          onSubmitted: (_) => _saveEdit(index, col.key, value),
         ),
       );
     } else {
@@ -2929,6 +3321,9 @@ class _CustomDataTableState extends State<CustomDataTable> {
       }
 
       TextStyle finalStyle = cellStyle;
+      if (isRight) {
+        finalStyle = finalStyle.copyWith(fontFeatures: const [FontFeature.tabularFigures()]);
+      }
       if (fmt != null) {
         finalStyle = finalStyle.copyWith(
           fontWeight: fmt.fontWeight,
@@ -2983,8 +3378,7 @@ class _CustomDataTableState extends State<CustomDataTable> {
         content = GestureDetector(
           onLongPress: () {
             Clipboard.setData(ClipboardData(text: display));
-            ScaffoldMessenger.of(context)
-                .showSnackBar(const SnackBar(content: Text('Copied to clipboard')));
+            showTableToast(context, 'Copied to clipboard');
           },
           child: content,
         );
@@ -2996,28 +3390,22 @@ class _CustomDataTableState extends State<CustomDataTable> {
             if (!isEditing) _startEditing(index, col.key, value);
           },
           child: MouseRegion(
-            cursor: SystemMouseCursors.click,
-            child: Container(
-              decoration: BoxDecoration(
-                border:
-                    Border.all(color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.3)),
-                borderRadius: BorderRadius.circular(4),
-              ),
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-              child: content,
+            cursor: SystemMouseCursors.text,
+            child: CustomPaint(
+              foregroundPainter: _DashedUnderlinePainter(cs.primary),
+              child: Padding(padding: const EdgeInsets.only(bottom: 1), child: content),
             ),
           ),
         );
       }
     }
 
-    return KeyedSubtree(
-      key: ValueKey('cell_${rowId}_${col.key}'),
-      child: SizedBox(width: _layoutWidth(col), child: content),
-    );
+    return shell(col.key, content, wrap: col.textOverflow == TableTextOverflow.wrap);
   }
 
-  Widget _buildActionsCell(BuildContext context, Map<String, dynamic> rowData, int rowIndex) {
+  Widget _buildActionsCell(
+      BuildContext context, Map<String, dynamic> rowData, int rowIndex, bool rowHovered) {
+    final resolved = _resolvedStyle!;
     if (widget.actionWidgets != null && widget.actionWidgets!.isNotEmpty) {
       return Center(
         child: Row(
@@ -3036,22 +3424,18 @@ class _CustomDataTableState extends State<CustomDataTable> {
     final visible = widget.actions!.where((a) => a.shouldShow?.call(rowData) ?? true).toList();
     if (visible.isEmpty) return const SizedBox.shrink();
 
+    final reveal = !_stylePreset.revealRowActionsOnHover ||
+        rowHovered ||
+        !RendererBinding.instance.mouseTracker.mouseIsConnected;
+
     return Center(
-      child: PopupMenuButton<String>(
-        tooltip: 'Actions',
-        icon: const Icon(Icons.more_vert, size: 20),
-        itemBuilder: (_) => visible.map((action) {
-          return PopupMenuItem<String>(
-            value: action.key,
-            child: Row(children: [
-              Icon(action.icon,
-                  color: action.color ?? Theme.of(context).colorScheme.primary, size: 18),
-              const SizedBox(width: 8),
-              Text(action.tooltip),
-            ]),
-          );
-        }).toList(),
-        onSelected: (val) => widget.onActionTap?.call(context, rowIndex, val, rowData),
+      child: TableRowActionsButton(
+        controller: _popover,
+        id: 'row:$rowIndex',
+        actions: visible,
+        style: resolved,
+        revealed: reveal,
+        onActionSelected: (a) => widget.onActionTap?.call(context, rowIndex, a.key, rowData),
       ),
     );
   }
@@ -3059,6 +3443,13 @@ class _CustomDataTableState extends State<CustomDataTable> {
   // ---------------------------------------------------------------------------
   // Footer rows
   // ---------------------------------------------------------------------------
+
+  String? get _firstFooterDataKey {
+    for (final c in _visibleColumns) {
+      if (!_footerSkipKeys.contains(c.key)) return c.key;
+    }
+    return null;
+  }
 
   static const _footerSkipKeys = ['_actions', '_checkbox', '_rowNumber', '_expand'];
 
@@ -3080,100 +3471,70 @@ class _CustomDataTableState extends State<CustomDataTable> {
     List<TableColumn> cols,
     TextStyle tStyle,
     Map<String, String> footerByKey,
-    double hInset,
   ) {
-    return Padding(
-      padding: EdgeInsets.symmetric(horizontal: hInset),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: cols.map((col) {
-          final text = footerByKey[col.key] ?? '';
-          return SizedBox(
-            width: _layoutWidth(col),
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: cols.map((col) {
+        final text = footerByKey[col.key] ?? '';
+        // Demo: the first data cell's label ("Total (N items)") is muted,
+        // weight 400. A caller `totalTextStyle` and numeric cells keep tStyle.
+        final isLabel = widget.totalTextStyle == null &&
+            text.isNotEmpty &&
+            col.key == _firstFooterDataKey &&
+            RegExp(r'\p{L}{2,}', unicode: true).hasMatch(text);
+        final cellStyle = isLabel
+            ? tStyle.copyWith(
+                color: _resolvedStyle?.iconMuted, fontWeight: FontWeight.w400)
+            : tStyle;
+        return SizedBox(
+          width: _layoutWidth(col),
+          child: Padding(
+            padding: EdgeInsets.symmetric(horizontal: _cellPadH(col)),
             child: Text(
               text,
-              style: tStyle,
+              style: cellStyle,
               textAlign: col.alignment,
-              softWrap: true,
-              maxLines: 2,
+              softWrap: false,
+              maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
-          );
-        }).toList(),
-      ),
+          ),
+        );
+      }).toList(),
     );
   }
 
-  /// Footer row uses the same special / frozen / scrollable sections as the body so
-  /// cells line up under body columns (including the pinned actions column).
+  /// Footer row uses the same zone / scrollable regions as the body
+  /// so cells line up under body columns; the zone is sticky and opaque.
   Widget _buildAlignedFooterRow(BuildContext context, TextStyle tStyle, Map<String, String> footerByKey) {
     final visible = _visibleColumns;
     final split = _splitColumns(visible);
-    final hInset = _horizontalMargin;
-    final preset = _stylePreset;
     final resolved = _resolvedStyle!;
-    final footerBg = Theme.of(context).colorScheme.secondary.withValues(alpha: 0.08);
+    final zoneCols = <TableColumn>[...split.special, ...split.frozen];
+    final zoneW = _sumWidths(zoneCols);
+    final scrollW = _sumWidths(split.scrollable);
 
-    Widget sectionStrip(List<TableColumn> cols, {bool rightEdge = false}) {
-      if (cols.isEmpty) return const SizedBox.shrink();
-      return SizedBox(
-        width: _sectionOuterWidth(_sumWidths(cols)),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: footerBg,
-            border: rightEdge
-                ? Border(
-                    right: BorderSide(
-                      color: resolved.separatorColor,
-                      width: preset.rowSeparatorWidth,
-                    ),
-                  )
-                : null,
-          ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 12),
-            child: _buildFooterSectionCells(context, cols, tStyle, footerByKey, hInset),
-          ),
-        ),
+    Widget strip(List<TableColumn> cols, double w) {
+      return CdtFooterStrip(
+        resolved: resolved,
+        width: w,
+        child: _buildFooterSectionCells(context, cols, tStyle, footerByKey),
       );
     }
-
-    final hasSplit = split.special.isNotEmpty || split.frozen.isNotEmpty;
-    if (!hasSplit) {
-      return SizedBox(
-        width: _totalScrollWidth(visible),
-        child: DecoratedBox(
-          decoration: BoxDecoration(color: footerBg),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 12),
-            child: _buildFooterSectionCells(context, visible, tStyle, footerByKey, hInset),
-          ),
-        ),
-      );
-    }
-
-    final sectionCount = (split.special.isNotEmpty ? 1 : 0) +
-        (split.frozen.isNotEmpty ? 1 : 0) +
-        (split.scrollable.isNotEmpty ? 1 : 0);
-    final innerTotalWidth = _sumWidths(split.special) +
-        _sumWidths(split.frozen) +
-        _sumWidths(split.scrollable) +
-        sectionCount * 2 * hInset;
 
     return SizedBox(
-      width: innerTotalWidth,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (split.special.isNotEmpty)
-            sectionStrip(
-              split.special,
-              rightEdge: split.frozen.isNotEmpty || split.scrollable.isNotEmpty,
-            ),
-          if (split.frozen.isNotEmpty)
-            sectionStrip(split.frozen, rightEdge: split.scrollable.isNotEmpty),
-          if (split.scrollable.isNotEmpty) sectionStrip(split.scrollable),
-        ],
+      width: zoneW + scrollW,
+      child: IntrinsicHeight(
+        child: _composeRow(
+          controller: _footerHorizontalScrollController ?? _horizontalScrollController,
+          zone: zoneCols.isEmpty
+              ? null
+              : _withZoneEdge(strip(zoneCols, zoneW),
+                  split.scrollable.isNotEmpty),
+          zoneW: zoneW,
+          scrollable: split.scrollable.isEmpty ? null : strip(split.scrollable, scrollW),
+          scrollW: scrollW,
+        ),
       ),
     );
   }
@@ -3210,7 +3571,7 @@ class _CustomDataTableState extends State<CustomDataTable> {
     if (totals.isEmpty) return const SizedBox.shrink();
 
     final footerByKey = <String, String>{
-      for (final entry in totals.entries) entry.key: entry.value.toStringAsFixed(2),
+      for (final entry in totals.entries) entry.key: CdtFooterStyle.formatSum(entry.value),
     };
     return _buildFooterScrollable(context, tStyle, footerByKey);
   }
@@ -3225,121 +3586,12 @@ class _CustomDataTableState extends State<CustomDataTable> {
     return null;
   }
 
-  // ---------------------------------------------------------------------------
-  // Column filter menu
-  // ---------------------------------------------------------------------------
-
-  List<PopupMenuEntry<dynamic>> _buildColumnMenuItems(BuildContext context, TableColumn col) {
-    final items = <PopupMenuEntry<dynamic>>[];
-    final canFreeze = widget.enableRuntimeFreeze &&
-        !const ['_actions', '_checkbox', '_expand', '_rowNumber'].contains(col.key);
-    final hasFilter = _filterOptionsForColumn(col.key).isNotEmpty;
-
-    if (canFreeze) {
-      final frozen = _runtimeFrozenColumns.contains(col.key);
-      items.add(PopupMenuItem<dynamic>(
-        value: 'toggle_freeze',
-        child: Row(mainAxisSize: MainAxisSize.min, children: [
-          Icon(frozen ? Icons.lock_open : Icons.lock,
-              size: 16, color: Theme.of(context).colorScheme.primary),
-          const SizedBox(width: 8),
-          Text(frozen ? 'Unfreeze Column' : 'Freeze Column',
-              style: Theme.of(context).textTheme.bodySmall),
-        ]),
-      ));
-    }
-    if (hasFilter) {
-      if (canFreeze) items.add(const PopupMenuDivider());
-      items.add(PopupMenuItem<dynamic>(
-        value: 'open_filter',
-        child: Row(mainAxisSize: MainAxisSize.min, children: [
-          Icon(Icons.filter_alt_outlined,
-              size: 16, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.5)),
-          const SizedBox(width: 8),
-          Text('Filter', style: Theme.of(context).textTheme.bodySmall),
-          const Spacer(),
-          Icon(Icons.chevron_right,
-              size: 16, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.5)),
-        ]),
-      ));
-    }
-    return items;
-  }
-
-  void _showFilterMenu(BuildContext context, TableColumn col, BuildContext btnCtx) {
-    final options = _filterOptionsForColumn(col.key);
-    if (options.isEmpty) return;
-    final rb = btnCtx.findRenderObject() as RenderBox?;
-    final offset = rb?.localToGlobal(Offset.zero);
-    final size = rb?.size;
-    final screenSize = MediaQuery.of(context).size;
-
-    showMenu<dynamic>(
-      context: context,
-      position: RelativeRect.fromLTRB(
-        offset != null && size != null ? offset.dx + size.width : screenSize.width / 2,
-        offset?.dy ?? screenSize.height / 2,
-        screenSize.width,
-        screenSize.height,
-      ),
-      items: [
-        PopupMenuItem<dynamic>(
-            value: null,
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
-              Icon(Icons.clear, size: 16, color: Colors.grey),
-              const SizedBox(width: 8),
-              const Text('Clear Filter'),
-            ])),
-        const PopupMenuDivider(),
-        ...options.map((opt) {
-          final isSel = _columnFilters[col.key] == opt;
-          return PopupMenuItem<dynamic>(
-            value: opt,
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
-              SizedBox(
-                  width: 16,
-                  child: isSel
-                      ? Icon(Icons.check, size: 16, color: Theme.of(context).colorScheme.primary)
-                      : null),
-              const SizedBox(width: 8),
-              Expanded(child: Text(opt.toString())),
-            ]),
-          );
-        }),
-      ],
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-    ).then((val) {
-      if (val == null) {
-        _onColumnFilterChanged(col.key, null);
-      } else {
-        _onColumnFilterChanged(col.key, val);
-      }
-    });
-  }
-
-  // ---------------------------------------------------------------------------
-  // Formatting helpers
-  // ---------------------------------------------------------------------------
-
   RowFormattingRule? _matchFormattingRule(Map<String, dynamic> rowData, int i) {
     if (widget.rowFormattingRules == null) return null;
     for (final rule in widget.rowFormattingRules!) {
       if (rule.condition(rowData, i)) return rule;
     }
     return null;
-  }
-
-  Color _rowBgColor(BuildContext context, int index, RowFormattingRule? rule) {
-    if (rule?.backgroundColor != null) return rule!.backgroundColor!;
-    if (widget.rowColorBuilder != null) {
-      return widget.rowColorBuilder!(context, index);
-    }
-    final preset = _stylePreset;
-    if (!preset.stripedRows) return Theme.of(context).colorScheme.surface;
-    final resolved = _resolvedStyle!;
-    final stripe = resolved.stripeBackgroundColor;
-    if (index.isOdd && stripe != null) return stripe;
-    return Theme.of(context).colorScheme.surface;
   }
 
   TextStyle _effectiveCellStyle(TextStyle base, RowFormattingRule? rule) {
@@ -3406,4 +3658,226 @@ class _CustomDataTableState extends State<CustomDataTable> {
       ),
     );
   }
+}
+
+// -----------------------------------------------------------------------------
+// Private helpers for the surface (rows / headers / sticky zone)
+// -----------------------------------------------------------------------------
+
+/// Reports pointer hover to [builder] without rebuilding the whole table.
+class _HoverBuilder extends StatefulWidget {
+  const _HoverBuilder({required this.builder, this.cursor = MouseCursor.defer});
+
+  final Widget Function(BuildContext context, bool hovered) builder;
+  final MouseCursor cursor;
+
+  @override
+  State<_HoverBuilder> createState() => _HoverBuilderState();
+}
+
+class _HoverBuilderState extends State<_HoverBuilder> {
+  bool _hovered = false;
+
+  void _set(bool v) {
+    if (_hovered != v && mounted) setState(() => _hovered = v);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: widget.cursor,
+      onEnter: (_) => _set(true),
+      onExit: (_) => _set(false),
+      child: widget.builder(context, _hovered),
+    );
+  }
+}
+
+/// Keeps [child] pinned to the left edge of the horizontal viewport by
+/// translating it with the scroll offset (demo `position: sticky; left: 0`).
+/// Pinning is disabled when the zone would leave under 120px for scrolling
+/// content.
+class _StickyZone extends StatelessWidget {
+  const _StickyZone({
+    required this.controller,
+    required this.zoneWidth,
+    required this.child,
+  });
+
+  final ScrollController? controller;
+  final double zoneWidth;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = controller;
+    if (c == null) return child;
+    return AnimatedBuilder(
+      animation: c,
+      child: child,
+      builder: (context, child) {
+        var dx = 0.0;
+        if (c.hasClients && c.positions.length == 1) {
+          final pos = c.position;
+          if (pos.hasContentDimensions && zoneWidth <= pos.viewportDimension - 120) {
+            dx = pos.pixels.clamp(0.0, pos.maxScrollExtent);
+          }
+        }
+        return Transform.translate(offset: Offset(dx, 0), child: child);
+      },
+    );
+  }
+}
+
+enum _StickySide { none, start }
+
+/// A fixed-width region of a table row that is laid out at [baseDx] away from
+/// its visual place and, when [side] is start, stays stuck to the left
+/// edge of the horizontal viewport while the row scrolls under it.
+class _StickyRegion extends StatefulWidget {
+  const _StickyRegion({
+    required this.controller,
+    required this.width,
+    required this.baseDx,
+    required this.side,
+    required this.child,
+  });
+
+  final ScrollController? controller;
+  final double width;
+  final double baseDx;
+  final _StickySide side;
+  final Widget child;
+
+  @override
+  State<_StickyRegion> createState() => _StickyRegionState();
+}
+
+class _StickyRegionState extends State<_StickyRegion> {
+  double _shownDx = 0;
+
+  /// Sticky offset for the current scroll position (0 when not sticky).
+  double _stickyDx() {
+    final c = widget.controller;
+    if (c == null || widget.side == _StickySide.none) return 0;
+    if (!c.hasClients || c.positions.length != 1) return 0;
+    final pos = c.position;
+    if (!pos.hasContentDimensions) return 0;
+    // A too-wide frozen zone stops sticking.
+    if (widget.width > pos.viewportDimension - 120) return 0;
+    return pos.pixels.clamp(0.0, pos.maxScrollExtent);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final inner = SizedBox(width: widget.width, child: widget.child);
+    final c = widget.controller;
+    if (c == null || widget.side == _StickySide.none) {
+      return widget.baseDx == 0
+          ? inner
+          : Transform.translate(offset: Offset(widget.baseDx, 0), child: inner);
+    }
+    // Scroll extents are only known after layout and do not notify the
+    // controller: re-check once the frame is done.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && (_stickyDx() - _shownDx).abs() > 0.01) setState(() {});
+    });
+    return AnimatedBuilder(
+      animation: c,
+      builder: (context, _) {
+        final dx = _stickyDx();
+        _shownDx = dx;
+        return Transform.translate(offset: Offset(widget.baseDx + dx, 0), child: inner);
+      },
+    );
+  }
+}
+
+/// 26x26 rounded icon button (chevron, kebab-like controls).
+class _CdtIconButton extends StatefulWidget {
+  const _CdtIconButton({
+    required this.resolved,
+    required this.onPressed,
+    required this.builder,
+  });
+
+  final TableStyleResolved resolved;
+  final VoidCallback onPressed;
+  final Widget Function(Color color) builder;
+
+  @override
+  State<_CdtIconButton> createState() => _CdtIconButtonState();
+}
+
+class _CdtIconButtonState extends State<_CdtIconButton> {
+  bool _hovered = false;
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final r = widget.resolved;
+    final ring = _focused && FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
+    final radius = BorderRadius.circular(6);
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        SizedBox(
+          width: 26,
+          height: 26,
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkResponse(
+              onTap: widget.onPressed,
+              onHover: (h) => setState(() => _hovered = h),
+              onFocusChange: (f) => setState(() => _focused = f),
+              customBorder: RoundedRectangleBorder(borderRadius: radius),
+              hoverColor: r.hoverTint,
+              highlightColor: Colors.transparent,
+              focusColor: Colors.transparent,
+              splashFactory: NoSplash.splashFactory,
+              child: Center(
+                child: widget.builder(_hovered || _focused ? cs.onSurface : r.iconMuted),
+              ),
+            ),
+          ),
+        ),
+        if (ring)
+          Positioned(
+            left: -3,
+            top: -3,
+            right: -3,
+            bottom: -3,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: r.focusRingOuter, width: 2),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _DashedUnderlinePainter extends CustomPainter {
+  _DashedUnderlinePainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color.withValues(alpha: 0.6)
+      ..strokeWidth = 1;
+    final y = size.height - 0.5;
+    for (var x = 0.0; x < size.width; x += 5) {
+      canvas.drawLine(Offset(x, y), Offset(math.min(x + 3, size.width), y), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DashedUnderlinePainter old) => old.color != color;
 }

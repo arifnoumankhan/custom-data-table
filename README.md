@@ -1,5 +1,5 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![pub version](https://img.shields.io/badge/version-0.1.4-blue)](pubspec.yaml)
+[![pub version](https://img.shields.io/badge/version-0.2.0-blue)](pubspec.yaml)
 
 # custom_data_table
 
@@ -15,12 +15,32 @@ A feature-rich, themeable Flutter data table with:
 - Row expansion (expandable rows)
 - Conditional row and cell formatting
 - Virtual scrolling for large datasets
-- 10 built-in style presets (Orbit, Classic, Modern, Pro, Minimal, Vivid, Carbon, Frost, Atlas, Prism)
+- Four built-in style presets (`barioo`, `classic`, `compact`, `refined`)
 - `CustomDataTableLight` — lean read-only variant for dialogs and panels
 
 ![Screenshot](https://placeholder.com/screenshot.png)
 
 ---
+
+## What's new in 0.2.0
+
+The whole card was redesigned (toolbar, collapsible search, popover menus,
+rows, header, expansion, skeleton / empty states, totals, pagination). The
+public API is backward compatible; all new parameters are optional.
+
+* Search is an icon that expands into the input (`collapsibleSearch`). `onSearch` / `onSearchChanged` receive the **trimmed** query, once per real change (whitespace-only counts as empty); the field never rewrites what the user typed except to clear whitespace-only text on blur.
+* System column order is expand, checkbox, `#`, actions, data columns; the **actions column stays in the left sticky zone** (as in 0.1.x). The default `actionsColumnWidth` is now `56` (was `60`).
+* `expandedRowBuilder` content is wrapped in a sticky, viewport-clamped shell; use `TableExpandedDetails` / `TableExpandedField` for a ready-made key/value grid. Expanded rows are tracked by row id (rows without `id` / `uuid` / `key` fall back to a hash of their content, so give rows an id when using expansion) and pruned when data changes.
+* `isLoading` shows skeleton rows (`skeletonLoading`) when there are no rows yet (first load / empty data). While rows are already shown (reload, page change, search) they stay under a dim overlay with a spinner as before. `loadingWidget` always wins; `skeletonLoading: false` always uses the spinner overlay.
+* `showSumTotals` keeps printing two decimals (`150.00`).
+* `onCellTap` `colIndex` is the index into your own `columns` (system columns are not counted).
+* Row-action menu icons are neutral unless the caller sets `TableAction.color` (or the action is destructive); the default colours of `TableActionEdit` etc. are no longer shown in the menu.
+* Accessibility: sortable headers are buttons announcing their sort state, selection checkboxes are labelled (`selectRowLabel` / `selectAllLabel`, defaults `'Select row'` / `'Select all'`), pager chevrons read `'Previous page'` / `'Next page'` (`PaginationControlLabels`), the expand chevron reads `'Row details'` unless `expandChevronLabelBuilder` is given.
+* Pagination wraps instead of overflowing on narrow widths / large text and shows `Showing 0 of 0` when there are no rows.
+* New optional parameters: `collapsibleSearch`, `searchToggleTooltip`, `searchActiveLabelBuilder`, `searchClearTooltip`, `exportTooltip`, `skeletonLoading`, `selectRowLabel`, `selectAllLabel`, `expandChevronLabelBuilder`, `expandedRowLayout`, `emptyStateTitle`, `emptyStateClearLabel`.
+* Requires Dart `>=3.6` / Flutter `>=3.27`.
+
+See `CHANGELOG.md` for the migration notes and opt-outs.
 
 ## Install
 
@@ -28,7 +48,7 @@ A feature-rich, themeable Flutter data table with:
 
 ```yaml
 dependencies:
-  custom_data_table: ^0.1.4
+  custom_data_table: ^0.2.0
 ```
 
 ### From GitHub
@@ -38,7 +58,7 @@ dependencies:
   custom_data_table:
     git:
       url: https://github.com/arifnoumankhan/custom-data-table.git
-      ref: v0.1.4   # or main for latest
+      ref: v0.2.0   # or main for latest
 ```
 
 ### Local path (development)
@@ -133,18 +153,29 @@ class _MyPageState extends State<MyPage> {
 | `showActions` | `bool` | `false` | Show the row-level actions column |
 | `actions` | `List<TableAction>?` | — | Action descriptors for the actions column |
 | `actionWidgets` | `List<Widget>?` | — | Raw widgets appended to each action cell |
-| `actionsColumnWidth` | `double` | `60` | Width of the actions column |
+| `actionsColumnWidth` | `double` | `56` | Width of the actions column (left sticky zone, after expand/checkbox/`#`) |
 | `onActionTap` | `ActionCallback?` | — | `(context, rowIndex, actionKey, rowData)` |
 | `onCellTap` | `CellTapCallback?` | — | `(context, rowIndex, colIndex, value)` |
-| `isLoading` | `bool` | `false` | Show loading overlay on the data area |
-| `loadingWidget` | `Widget?` | — | Custom loading widget; default is `CircularProgressIndicator` |
-| `emptyStateWidget` | `Widget?` | — | Custom empty state; default shows inbox icon |
+| `isLoading` | `bool` | `false` | Show the loading state on the data area (skeleton rows by default) |
+| `loadingWidget` | `Widget?` | — | Custom loading widget; always wins over the skeleton |
+| `skeletonLoading` | `bool` | `true` | Skeleton rows while loading with no rows yet; with rows the dim spinner overlay is kept; `false` always uses the spinner |
+| `emptyStateWidget` | `Widget?` | — | Custom empty state; default is the built-in one with a "Clear search & filters" link |
+| `emptyStateTitle` | `String?` | `'No data'` | Copy override for the built-in empty state |
+| `emptyStateClearLabel` | `String?` | `'Clear search & filters'` | Copy override for the clear link |
 | `enableSorting` | `bool` | `true` | Enable column-header sort |
 | `enableMultiSort` | `bool` | `false` | Allow sorting by multiple columns |
 | `maxSortColumns` | `int` | `3` | Maximum columns in multi-sort |
 | `showSearch` | `bool` | `true` | Show the search field |
 | `searchHint` | `String?` | `'Search...'` | Placeholder text in the search field |
-| `onSearch` | `Function(String)?` | — | Called after the debounce when search changes |
+| `collapsibleSearch` | `bool` | `true` | Search is an icon that expands into the input; `false` keeps an always-visible field |
+| `searchToggleTooltip` | `String?` | `'Search'` | Tooltip of the collapsed search icon |
+| `searchActiveLabelBuilder` | `String Function(String)?` | `Search (filtered by "<q>")` | Tooltip/semantics label while a search is active |
+| `searchClearTooltip` | `String?` | `'Clear search'` | Tooltip of the clear button |
+| `selectRowLabel` | `String?` | `'Select row'` | Accessibility label of a row checkbox |
+| `selectAllLabel` | `String?` | `'Select all'` | Accessibility label of the header checkbox |
+| `expandChevronLabelBuilder` | `String Function(int, Map<String, dynamic>)?` | `'Row details'` | Accessibility label of a row's expand chevron |
+| `exportTooltip` | `String?` | `'Export (N columns)'` | Tooltip of the export button |
+| `onSearch` | `Function(String)?` | — | Called after the debounce with the **trimmed** query, only when it actually changed |
 | `isLocalSearch` | `bool` | `false` | Filter `data` locally instead of delegating to `onSearch` |
 | `searchDebounceDuration` | `Duration` | 300 ms | Debounce delay for search and filter changes |
 | `filterableColumns` | `List<String>?` | — | Column keys that get auto-generated filter dropdowns |
@@ -167,7 +198,8 @@ class _MyPageState extends State<MyPage> {
 | `frozenColumnsFromEnd` | `int?` | — | Number of trailing data columns to freeze |
 | `enableRuntimeFreeze` | `bool` | `false` | Let user freeze/unfreeze columns at runtime |
 | `stickyHeader` | `bool` | `true` | Pin the column header while the body scrolls |
-| `expandedRowBuilder` | `Widget Function?` | — | Builder for expandable row detail panel |
+| `expandedRowBuilder` | `Widget Function?` | — | Builder for the expandable row detail panel (wrapped in the expanded-row shell) |
+| `expandedRowLayout` | `ExpandedRowLayout` | `stickyViewport` | `stickyViewport` pins the panel to the left edge and clamps it to the visible width; `fullWidth` scrolls with the row |
 | `maxHeight` | `double?` | `400` | Maximum table height in pixels |
 | `showSumTotals` | `bool` | `false` | Auto-calculate and show column sum totals |
 | `totalRow` | `List<dynamic>?` | — | Manually supplied totals row values (legacy positional list) |
@@ -184,7 +216,7 @@ class _MyPageState extends State<MyPage> {
 | `preferencesKey` | `String?` | — | Storage key for `saveColumnPreferences` |
 | `enableVirtualScrolling` | `bool` | `false` | Use virtual scrolling for very large datasets |
 | `stylePresets` | `List<TableStylePreset>` | built-in | Available presets in the style picker |
-| `defaultStylePreset` | `TableStylePreset?` | `orbit` | Initial style preset |
+| `defaultStylePreset` | `TableStylePreset?` | `barioo` | Initial style preset |
 | `enableStylePicker` | `bool` | `true` | Show the style-picker button in the toolbar |
 | `onStylePresetChanged` | `ValueChanged?` | — | Called when the user picks a new preset |
 | `rowColorBuilder` | `RowColorBuilder?` | — | Per-row background color override |
@@ -226,12 +258,12 @@ Use `CustomDataTableLight.text(...)` when every cell is plain text.
 ```dart
 CustomDataTable(
   // ...
-  defaultStylePreset: TableStylePresets.pro,
+  defaultStylePreset: TableStylePresets.refined,
   enableStylePicker: false,   // hide the in-table picker
 )
 ```
 
-Built-in presets: `orbit`, `modern`, `classic`, `pro`, `minimal`, `vivid`, `carbon`, `frost`, `atlas`, `prism`.
+Built-in presets: `barioo` (default), `classic`, `compact`, `refined` (reveals row actions on hover, dims header icons until hover). A saved preset id that no longer exists falls back to the default.
 
 ### Custom Preset
 
@@ -319,7 +351,7 @@ CustomDataTable(
 )
 ```
 
-Use **`totalRowByColumnKey`** when footer totals must sit under specific columns (e.g. amount under `total`, label under `name`) while an actions column is pinned on the right:
+Use **`totalRowByColumnKey`** when footer totals must sit under specific columns (e.g. amount under `total`, label under `name`) while the actions column is pinned on the left:
 
 ```dart
 CustomDataTable(

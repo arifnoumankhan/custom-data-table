@@ -20,13 +20,22 @@ class TableAction {
   /// returns `true` for the row's data map.
   final bool Function(dynamic rowData)? shouldShow;
 
+  final bool? _colorExplicit;
+
+  /// Whether the caller chose [color] (as opposed to the built-in default of
+  /// the convenience subclasses such as [TableActionEdit]). The refined row
+  /// menu shows neutral icons unless this is `true` (or the action is
+  /// destructive).
+  bool get hasExplicitColor => _colorExplicit ?? color != null;
+
   const TableAction({
     required this.key,
     required this.icon,
     required this.tooltip,
     this.color,
     this.shouldShow,
-  });
+    bool? colorExplicit,
+  }) : _colorExplicit = colorExplicit;
 }
 
 // ---------------------------------------------------------------------------
@@ -42,6 +51,7 @@ class TableActionEdit extends TableAction {
           key: ActionKeys.edit,
           icon: Icons.edit,
           color: color ?? Colors.blue,
+          colorExplicit: color != null,
         );
 }
 
@@ -54,6 +64,7 @@ class TableActionDelete extends TableAction {
           key: ActionKeys.delete,
           icon: Icons.delete,
           color: color ?? Colors.red,
+          colorExplicit: color != null,
         );
 }
 
@@ -66,6 +77,7 @@ class TableActionView extends TableAction {
           key: ActionKeys.view,
           icon: Icons.visibility,
           color: color ?? Colors.green,
+          colorExplicit: color != null,
         );
 }
 
@@ -78,6 +90,7 @@ class TableActionPrint extends TableAction {
           key: ActionKeys.print,
           icon: Icons.print,
           color: color ?? Colors.orange,
+          colorExplicit: color != null,
         );
 }
 
@@ -90,6 +103,7 @@ class TableActionShare extends TableAction {
           key: ActionKeys.share,
           icon: Icons.share,
           color: color ?? Colors.purple,
+          colorExplicit: color != null,
         );
 }
 
@@ -102,6 +116,7 @@ class TableActionDownload extends TableAction {
           key: ActionKeys.download,
           icon: Icons.download,
           color: color ?? Colors.teal,
+          colorExplicit: color != null,
         );
 }
 
@@ -114,6 +129,7 @@ class TableActionDuplicate extends TableAction {
           key: ActionKeys.duplicate,
           icon: Icons.copy,
           color: color ?? Colors.blue,
+          colorExplicit: color != null,
         );
 }
 
@@ -126,6 +142,7 @@ class TableActionArchive extends TableAction {
           key: ActionKeys.archive,
           icon: Icons.archive,
           color: color ?? Colors.grey,
+          colorExplicit: color != null,
         );
 }
 
@@ -138,6 +155,7 @@ class TableActionRestore extends TableAction {
           key: ActionKeys.restore,
           icon: Icons.restore,
           color: color ?? Colors.green,
+          colorExplicit: color != null,
         );
 }
 
@@ -150,6 +168,7 @@ class TableActionDeactivate extends TableAction {
           key: ActionKeys.deactivate,
           icon: Icons.power_settings_new,
           color: color ?? Colors.red,
+          colorExplicit: color != null,
         );
 }
 
@@ -162,6 +181,7 @@ class TableActionActivate extends TableAction {
           key: ActionKeys.activate,
           icon: Icons.power_settings_new,
           color: color ?? Colors.green,
+          colorExplicit: color != null,
         );
 }
 
@@ -174,6 +194,7 @@ class TableActionSettings extends TableAction {
           key: ActionKeys.settings,
           icon: Icons.settings,
           color: color ?? Colors.grey,
+          colorExplicit: color != null,
         );
 }
 
@@ -186,5 +207,6 @@ class TableActionPrintLabels extends TableAction {
           key: ActionKeys.printLabels,
           icon: CupertinoIcons.barcode,
           color: color ?? Colors.blueGrey,
+          colorExplicit: color != null,
         );
 }

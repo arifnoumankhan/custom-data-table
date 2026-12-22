@@ -1,4 +1,5 @@
 import 'package:custom_data_table/custom_data_table.dart';
+import 'package:custom_data_table/src/widgets/states/table_skeleton.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -51,10 +52,20 @@ void main() {
       expect(find.byType(CustomDataTable), findsOneWidget);
     });
 
-    testWidgets('shows loading overlay when isLoading is true', (tester) async {
+    testWidgets('shows skeleton rows (not a spinner) on first load without rows', (tester) async {
+      await tester.pumpWidget(buildTable(tableData: const [], isLoading: true));
+      await tester.pump();
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.byType(CdtSkeletonRows), findsOneWidget);
+    });
+
+    testWidgets('keeps rows and shows the dim spinner when reloading existing rows',
+        (tester) async {
       await tester.pumpWidget(buildTable(isLoading: true));
       await tester.pump();
       expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.byType(CdtSkeletonRows), findsNothing);
+      expect(find.text('User 0'), findsOneWidget);
     });
 
     testWidgets('shows custom empty widget when data is empty', (tester) async {
@@ -156,9 +167,9 @@ void main() {
       expect(find.text('Total:'), findsOneWidget);
       expect(find.text('RM 10.000'), findsOneWidget);
 
-      final refHeaderRect = tester.getRect(find.text('Ref'));
+      final refHeaderRect = tester.getRect(find.text('REF'));
       final totalRect = tester.getRect(find.text('Total:'));
-      final amountHeaderRect = tester.getRect(find.text('Amount'));
+      final amountHeaderRect = tester.getRect(find.text('AMOUNT'));
       final amountFooterRect = tester.getRect(find.text('RM 10.000'));
 
       expect((totalRect.left - refHeaderRect.left).abs(), lessThan(12));
@@ -209,8 +220,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Show'), findsOneWidget);
-      expect(find.text('Page 2 of 5'), findsOneWidget);
+      expect(find.text('Items per page'), findsOneWidget);
+      expect(find.text('Showing 26–50'), findsOneWidget);
+      expect(find.text('5'), findsOneWidget);
       expect(find.byType(DropdownButtonFormField<PaginationPerPageOption>), findsOneWidget);
     });
 
@@ -391,26 +403,25 @@ void main() {
     });
 
     test('findById returns correct preset', () {
-      final preset = TableStylePresets.findById('orbit');
+      final preset = TableStylePresets.findById('refined');
       expect(preset, isNotNull);
-      expect(preset!.id, 'orbit');
-      expect(preset.label, 'Orbit');
+      expect(preset!.id, 'refined');
+      expect(preset.label, 'Refined');
     });
 
-    test('findById returns null for unknown id', () {
-      final preset = TableStylePresets.findById('unknown_preset_xyz');
-      expect(preset, isNull);
+    test('findById returns null for unknown id (stale saved preference)', () {
+      expect(TableStylePresets.findById('unknown_preset_xyz'), isNull);
+      expect(TableStylePresets.findById('orbit'), isNull);
     });
 
-    test('orbit preset has expected properties', () {
-      const preset = TableStylePresets.orbit;
-      expect(preset.stripedRows, true);
-      expect(preset.headerUppercase, false);
+    test('builtIn contains barioo, classic, compact and refined', () {
+      expect(TableStylePresets.builtIn.map((p) => p.id),
+          containsAll(['barioo', 'classic', 'compact', 'refined']));
     });
 
-    test('pro preset uses uppercase headers', () {
-      const preset = TableStylePresets.pro;
-      expect(preset.headerUppercase, true);
+    test('barioo preset uses uppercase headers', () {
+      expect(TableStylePresets.barioo.headerUppercase, true);
+      expect(TableStylePresets.classic.headerUppercase, false);
     });
   });
 }

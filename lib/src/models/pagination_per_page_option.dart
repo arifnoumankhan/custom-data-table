@@ -40,12 +40,20 @@ class PaginationControlLabels {
     this.perPageHint = 'Limit',
     this.page = 'Page',
     this.pageOf = 'of',
+    this.previousPage = 'Previous page',
+    this.nextPage = 'Next page',
   });
 
   final String showPrefix;
   final String perPageHint;
   final String page;
   final String pageOf;
+
+  /// Accessibility label of the "previous page" chevron.
+  final String previousPage;
+
+  /// Accessibility label of the "next page" chevron.
+  final String nextPage;
 
   static const PaginationControlLabels defaults = PaginationControlLabels();
 }

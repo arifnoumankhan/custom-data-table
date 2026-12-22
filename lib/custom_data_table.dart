@@ -11,3 +11,5 @@ export 'src/theme/table_theme.dart';
 export 'src/widgets/custom_data_table.dart';
 export 'src/widgets/custom_data_table_light.dart';
 export 'src/widgets/custom_pagination_control_widget.dart';
+export 'src/widgets/expansion/expanded_row_shell.dart' show ExpandedRowLayout;
+export 'src/widgets/expansion/table_expanded_details.dart';

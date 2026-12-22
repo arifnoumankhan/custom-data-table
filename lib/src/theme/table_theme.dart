@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../widgets/popover/style_picker_popover.dart';
+
 /// Logical surface tone resolved against a [ColorScheme].
 ///
 /// Using tones (rather than raw colors) keeps presets theme-aware: a single
@@ -96,6 +98,19 @@ class TableStylePreset {
   final TableSurfaceTone selectionSurface;
   final TableSurfaceTone stripeSurface;
 
+  // ---- Chrome details (additive) ----
+
+  /// Width of the outer card border (demo card border, 0.5px).
+  final double outerBorderWidth;
+
+  /// When true, the per-row kebab is invisible until the row is hovered or
+  /// focused (demo `refined` preset).
+  final bool revealRowActionsOnHover;
+
+  /// When true, header sort/funnel icons are dimmed (~45%) until the header
+  /// cell is hovered, sorted, filtered or focused (demo `refined` preset).
+  final bool dimHeaderIconsUntilHover;
+
   const TableStylePreset({
     required this.id,
     required this.label,
@@ -121,6 +136,9 @@ class TableStylePreset {
     required this.hoverSurface,
     required this.selectionSurface,
     required this.stripeSurface,
+    this.outerBorderWidth = 0.5,
+    this.revealRowActionsOnHover = false,
+    this.dimHeaderIconsUntilHover = false,
   });
 
   TableStylePreset copyWith({
@@ -148,6 +166,9 @@ class TableStylePreset {
     TableSurfaceTone? hoverSurface,
     TableSurfaceTone? selectionSurface,
     TableSurfaceTone? stripeSurface,
+    double? outerBorderWidth,
+    bool? revealRowActionsOnHover,
+    bool? dimHeaderIconsUntilHover,
   }) {
     return TableStylePreset(
       id: id ?? this.id,
@@ -174,6 +195,11 @@ class TableStylePreset {
       hoverSurface: hoverSurface ?? this.hoverSurface,
       selectionSurface: selectionSurface ?? this.selectionSurface,
       stripeSurface: stripeSurface ?? this.stripeSurface,
+      outerBorderWidth: outerBorderWidth ?? this.outerBorderWidth,
+      revealRowActionsOnHover:
+          revealRowActionsOnHover ?? this.revealRowActionsOnHover,
+      dimHeaderIconsUntilHover:
+          dimHeaderIconsUntilHover ?? this.dimHeaderIconsUntilHover,
     );
   }
 }
@@ -182,9 +208,8 @@ class TableStylePreset {
 class TableStylePresets {
   TableStylePresets._();
 
-  /// Editorial / dashboard look. Default when no preset is specified.
   /// Barioo composite look — DEFAULT. Muted uppercase header, airy rows,
-  /// striped hover; matches docs/redesign/all_products_redesign/composite_final.html.
+  /// primary-tinted hover (no stripes).
   static const TableStylePreset barioo = TableStylePreset(
     id: 'barioo',
     label: 'Barioo',
@@ -256,10 +281,38 @@ class TableStylePresets {
     stripeSurface: TableSurfaceTone.none,
   );
 
+  /// Quiet, modern look: no header fill, medium-weight header, hairline
+  /// borders, row actions revealed on hover.
+  static const TableStylePreset refined = TableStylePreset(
+    id: 'refined',
+    label: 'Refined',
+    icon: Icons.view_agenda_outlined,
+    headerHeight: 40,
+    rowHeight: 44,
+    cellHorizontalPadding: 14,
+    cellVerticalPadding: 10,
+    showRowSeparators: true,
+    rowSeparatorWidth: 0.5,
+    showHeaderBottomBorder: true,
+    headerBottomBorderWidth: 0.5,
+    outerBorderRadius: BorderRadius.all(Radius.circular(10)),
+    stripedRows: false,
+    headerFontWeight: FontWeight.w500,
+    headerLetterSpacing: 0,
+    headerUppercase: false,
+    headerSurface: TableSurfaceTone.none,
+    hoverSurface: TableSurfaceTone.surfaceFaint,
+    selectionSurface: TableSurfaceTone.primaryFaint,
+    stripeSurface: TableSurfaceTone.none,
+    revealRowActionsOnHover: true,
+    dimHeaderIconsUntilHover: true,
+  );
+
   static const List<TableStylePreset> builtIn = [
     barioo,
     classic,
     compact,
+    refined,
   ];
 
   static TableStylePreset? findById(String id) {
@@ -284,6 +337,98 @@ class TableStyleResolved {
   final Color? containerAccentColor;
   final Color headerBottomBorderColor;
 
+  // ---- Additive tokens (all opaque unless noted) ----
+
+  /// Card/table surface. Mirrors `--c-surface`.
+  final Color surfaceColor;
+
+  /// Header fill flattened onto [surfaceColor]. Mirrors `--c-header`.
+  final Color headerOpaque;
+
+  /// Stripe fill flattened onto [surfaceColor]. Mirrors `--c-stripe`.
+  final Color stripeOpaque;
+
+  /// Row hover fill flattened onto [surfaceColor]. Mirrors `--c-hover-flat`.
+  final Color hoverOpaque;
+
+  /// Selected-row fill flattened onto [surfaceColor]. Mirrors `--c-sel-flat`.
+  final Color selectionOpaque;
+
+  /// Hover scrim over a selected row. Mirrors the demo selected+hover state.
+  final Color hoverOnSelectionOpaque;
+
+  /// Translucent hover tint (unflattened) for buttons/menu items. Mirrors `--c-hover-bg`.
+  final Color hoverTint;
+
+  /// Neutral hover scrim (onSurface 6%/8%) used over critical/selected rows.
+  /// Mirrors the demo neutral hover overlay.
+  final Color neutralScrim;
+
+  /// `surfaceContainerHighest` (opaque). Mirrors `--c-surfacehigh` (totals row, expand panel).
+  final Color surfaceHighOpaque;
+
+  /// Secondary text. Mirrors `--c-secondary` (#6B7280/#565D68).
+  final Color onSurfaceMuted;
+
+  /// Muted icon colour. Mirrors demo `#8A8F98`.
+  final Color iconMuted;
+
+  /// Faint icon colour. Mirrors demo `#9AA1AC`.
+  final Color iconFaint;
+
+  /// Colour for critical rows with no accent of their own. Mirrors `--c-critical`.
+  final Color criticalFallback;
+
+  /// Critical-row tint alpha (0.08 light / 0.16 dark). Mirrors `critTint`.
+  final double criticalTintAlpha;
+
+  /// Divider inside popovers/menus. Mirrors `--c-divider` (#EEF0F2).
+  final Color popoverDivider;
+
+  /// Popover border. Mirrors `.cdt-popover` border (outlineVariant).
+  final Color popoverBorder;
+
+  /// Popover shadow stack. Mirrors `.cdt-popover` box-shadow.
+  final List<BoxShadow> popoverShadow;
+
+  /// Dialog shadow stack. Mirrors `.cdt-confirmbox` box-shadow.
+  final List<BoxShadow> dialogShadow;
+
+  /// Confirm-dialog barrier. Mirrors `.cdt-confirmwrap` rgba(10,14,20,.4).
+  final Color confirmScrim;
+
+  /// Toast fill / text. Mirror `.cdt-toast` (#15181D on #fff, not themed).
+  final Color toastBackground;
+  final Color toastForeground;
+
+  /// Focus ring inner colour (2px). Mirrors `0 0 0 2px var(--c-surface)`.
+  final Color focusRingInner;
+
+  /// Focus ring outer colour (4px). Mirrors `0 0 0 4px var(--c-primary)`.
+  final Color focusRingOuter;
+
+  /// Skeleton bar base colour. Mirrors `.cdt-skel` background.
+  final Color skeletonBase;
+
+  /// Skeleton shimmer highlight. Mirrors `.cdt-skel` shine.
+  final Color skeletonHighlight;
+
+  /// Destructive bulk action (text; border at 35%). Mirrors
+  /// `.cdt-bulkbar button.danger` #A3281F (same in both modes).
+  final Color dangerColor;
+
+  /// Pagination "Items per page" / "Showing" text. Demo hard-codes #6B7280.
+  final Color paginationLabelColor;
+
+  /// Pagination page-number text. Demo hard-codes #565D68.
+  final Color paginationPageColor;
+
+  /// Brand colour for links/active items/primary toggles. Mirrors `--c-primary`.
+  final Color primaryColor;
+
+  /// True when resolved from a dark ColorScheme.
+  final bool isDark;
+
   const TableStyleResolved({
     required this.preset,
     required this.headerBackgroundColor,
@@ -293,14 +438,113 @@ class TableStyleResolved {
     required this.separatorColor,
     required this.containerAccentColor,
     required this.headerBottomBorderColor,
+    this.surfaceColor = const Color(0xFFFFFFFF),
+    this.headerOpaque = const Color(0xFFFFFFFF),
+    this.stripeOpaque = const Color(0xFFFFFFFF),
+    this.hoverOpaque = const Color(0xFFF3F5F8),
+    this.selectionOpaque = const Color(0xFFE8F0FC),
+    this.hoverOnSelectionOpaque = const Color(0xFFDCE6F7),
+    this.hoverTint = const Color(0x0D000000),
+    this.neutralScrim = const Color(0x0F000000),
+    this.surfaceHighOpaque = const Color(0xFFF3F5F8),
+    this.onSurfaceMuted = const Color(0xFF6B7280),
+    this.iconMuted = const Color(0xFF8A8F98),
+    this.iconFaint = const Color(0xFF9AA1AC),
+    this.criticalFallback = const Color(0xFFC4372B),
+    this.criticalTintAlpha = 0.08,
+    this.popoverDivider = const Color(0xFFEEF0F2),
+    this.popoverBorder = const Color(0xFFD7DBE1),
+    this.popoverShadow = const [],
+    this.dialogShadow = const [],
+    this.confirmScrim = const Color(0x660A0E14),
+    this.toastBackground = const Color(0xFF15181D),
+    this.toastForeground = const Color(0xFFFFFFFF),
+    this.focusRingInner = const Color(0xFFFFFFFF),
+    this.focusRingOuter = const Color(0xFF1E62D0),
+    this.skeletonBase = const Color(0xFFE9ECF0),
+    this.skeletonHighlight = const Color(0xE6FFFFFF),
+    this.dangerColor = const Color(0xFFA3281F),
+    this.paginationLabelColor = const Color(0xFF6B7280),
+    this.paginationPageColor = const Color(0xFF565D68),
+    this.primaryColor = const Color(0xFF1E62D0),
+    this.isDark = false,
   });
+
+  /// Critical row tint for [accent] over [surfaceColor] (opaque). Mirrors
+  /// `--c-crit-bg`.
+  Color criticalFlat(Color accent) => Color.alphaBlend(
+      accent.withValues(alpha: criticalTintAlpha), surfaceColor);
+
+  /// Critical row tint with hover scrim. Mirrors the demo critical+hover state.
+  Color criticalHoverFlat(Color accent) =>
+      Color.alphaBlend(neutralScrim, criticalFlat(accent));
 
   factory TableStyleResolved.from(
     TableStylePreset preset,
     ColorScheme colorScheme,
   ) {
     final separatorColor = colorScheme.outlineVariant;
+    final dark = colorScheme.brightness == Brightness.dark;
+    final surface = colorScheme.surface;
+    Color flat(Color? c) => c == null ? surface : Color.alphaBlend(c, surface);
+    final headerTone = _resolveTone(preset.headerSurface, colorScheme);
+    final hoverTone = _resolveTone(preset.hoverSurface, colorScheme);
+    final selTone = _resolveTone(preset.selectionSurface, colorScheme);
+    final scrim = colorScheme.onSurface.withValues(alpha: dark ? 0.08 : 0.06);
+    final selOpaque = flat(selTone);
+    // Demo shadow base rgb(15,20,30) in light; pure shadow colour in dark.
+    final shadow = dark ? colorScheme.shadow : const Color(0xFF0F141E);
     return TableStyleResolved(
+      surfaceColor: surface,
+      headerOpaque: flat(headerTone),
+      stripeOpaque: flat(_resolveTone(preset.stripeSurface, colorScheme)),
+      hoverOpaque: flat(hoverTone),
+      selectionOpaque: selOpaque,
+      hoverOnSelectionOpaque: Color.alphaBlend(scrim, selOpaque),
+      hoverTint: hoverTone ?? colorScheme.onSurface.withValues(alpha: 0.05),
+      neutralScrim: scrim,
+      surfaceHighOpaque: colorScheme.surfaceContainerHighest,
+      onSurfaceMuted: colorScheme.onSurfaceVariant,
+      iconMuted: const Color(0xFF8A8F98), // demo hard-codes (both themes)
+      iconFaint: const Color(0xFF9AA1AC), // demo hard-codes (both themes)
+      criticalFallback: colorScheme.error,
+      criticalTintAlpha: dark ? 0.16 : 0.08,
+      popoverDivider: colorScheme.outlineVariant.withValues(alpha: 0.4),
+      popoverBorder: colorScheme.outlineVariant,
+      popoverShadow: [
+        BoxShadow(
+            color: shadow.withValues(alpha: dark ? 0.30 : 0.06),
+            offset: const Offset(0, 1),
+            blurRadius: 2),
+        BoxShadow(
+            color: shadow.withValues(alpha: dark ? 0.45 : 0.16),
+            offset: const Offset(0, 12),
+            blurRadius: 24,
+            spreadRadius: -8),
+      ],
+      dialogShadow: [
+        BoxShadow(
+            color: shadow.withValues(alpha: dark ? 0.30 : 0.08),
+            offset: const Offset(0, 2),
+            blurRadius: 4),
+        BoxShadow(
+            color: shadow.withValues(alpha: dark ? 0.50 : 0.28),
+            offset: const Offset(0, 24),
+            blurRadius: 48,
+            spreadRadius: -12),
+      ],
+      confirmScrim: const Color(0x660A0E14),
+      toastBackground: const Color(0xFF15181D),
+      toastForeground: const Color(0xFFFFFFFF),
+      focusRingInner: surface,
+      focusRingOuter: colorScheme.primary,
+      // Bar = outlineVariant at .55 opacity (applied by the skeleton);
+      // shine = rgba(255,255,255,.9) light / .08 dark.
+      skeletonBase: colorScheme.outlineVariant,
+      skeletonHighlight:
+          dark ? const Color(0x14FFFFFF) : const Color(0xE6FFFFFF),
+      primaryColor: colorScheme.primary,
+      isDark: dark,
       preset: preset,
       headerBackgroundColor: _resolveTone(preset.headerSurface, colorScheme),
       hoverBackgroundColor: _resolveTone(preset.hoverSurface, colorScheme),
@@ -322,11 +566,13 @@ class TableStyleResolved {
       case TableSurfaceTone.surface:
         return cs.surface;
       case TableSurfaceTone.surfaceFaint:
-        return cs.onSurface.withValues(alpha: 0.04);
+        return cs.onSurface
+            .withValues(alpha: cs.brightness == Brightness.dark ? 0.07 : 0.04);
       case TableSurfaceTone.surfaceHigh:
         return cs.surfaceContainerHighest;
       case TableSurfaceTone.primaryFaint:
-        return cs.primaryContainer.withValues(alpha: 0.30);
+        return cs.primaryContainer
+            .withValues(alpha: cs.brightness == Brightness.dark ? 0.34 : 0.30);
       case TableSurfaceTone.primaryContainer:
         return cs.primaryContainer;
       case TableSurfaceTone.secondaryFaint:
@@ -358,63 +604,11 @@ class TableStylePicker extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return PopupMenuButton<String>(
-      tooltip: tooltip ?? 'Table style',
-      icon: DecoratedBox(
-        decoration: BoxDecoration(
-          color: theme.colorScheme.primaryContainer.withValues(alpha: 0.35),
-          borderRadius: BorderRadius.circular(6),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(6),
-          child: Icon(selected.icon, size: 20),
-        ),
-      ),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-      ),
-      onSelected: (id) {
-        final picked = presets.firstWhere(
-          (p) => p.id == id,
-          orElse: () => selected,
-        );
-        if (picked.id != selected.id) onChanged(picked);
-      },
-      itemBuilder: (_) => presets.map((preset) {
-        final isSelected = preset.id == selected.id;
-        return PopupMenuItem<String>(
-          value: preset.id,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                preset.icon,
-                size: 18,
-                color: isSelected
-                    ? theme.colorScheme.primary
-                    : theme.colorScheme.onSurface.withValues(alpha: 0.7),
-              ),
-              const SizedBox(width: 12),
-              Text(
-                preset.label,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  fontWeight: isSelected ? FontWeight.w600 : FontWeight.normal,
-                  color: isSelected ? theme.colorScheme.primary : theme.colorScheme.onSurface,
-                ),
-              ),
-              if (isSelected) ...[
-                const SizedBox(width: 12),
-                Icon(
-                  Icons.check,
-                  size: 16,
-                  color: theme.colorScheme.primary,
-                ),
-              ],
-            ],
-          ),
-        );
-      }).toList(),
+    return TableStylePickerButton(
+      selected: selected,
+      presets: presets,
+      onChanged: onChanged,
+      tooltip: tooltip,
     );
   }
 }
