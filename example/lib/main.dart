@@ -126,6 +126,10 @@ class _DemoHomeState extends State<DemoHome> {
   int _tab = 0;
   ThemeMode _themeMode = ThemeMode.light;
 
+  /// Phone view: the demo body shrinks to a 390px column and the app-wide
+  /// [CustomDataTableScope] switches every table to cards (`auto` below 600).
+  bool _phone = false;
+
   static const _tabs = [
     'Products',
     'Basic',
@@ -149,6 +153,11 @@ class _DemoHomeState extends State<DemoHome> {
         appBar: AppBar(
           title: const Text('CustomDataTable Demo'),
           actions: [
+            IconButton(
+              icon: Icon(_phone ? Icons.desktop_windows_outlined : Icons.smartphone),
+              tooltip: _phone ? 'Desktop view' : 'Phone view (cards)',
+              onPressed: () => setState(() => _phone = !_phone),
+            ),
             IconButton(
               icon: Icon(_themeMode == ThemeMode.dark
                   ? Icons.light_mode
@@ -180,7 +189,17 @@ class _DemoHomeState extends State<DemoHome> {
                 }).toList(),
               ),
             ),
-            Expanded(child: _buildTab(_tab)),
+            Expanded(
+              child: CustomDataTableScope(
+                mobileLayout: _phone ? MobileLayout.auto : MobileLayout.table,
+                child: Center(
+                  child: SizedBox(
+                    width: _phone ? 390 : double.infinity,
+                    child: _buildTab(_tab),
+                  ),
+                ),
+              ),
+            ),
           ],
         ),
       ),

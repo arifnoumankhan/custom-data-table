@@ -1,5 +1,5 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![pub version](https://img.shields.io/badge/version-0.2.0-blue)](pubspec.yaml)
+[![pub version](https://img.shields.io/badge/version-0.3.0-blue)](pubspec.yaml)
 
 # custom_data_table
 
@@ -42,13 +42,81 @@ public API is backward compatible; all new parameters are optional.
 
 See `CHANGELOG.md` for the migration notes and opt-outs.
 
+## Mobile card view
+
+On narrow widths each row can render as a **card** instead of a table row.
+It is opt-in and fully backward compatible: without any setting every table
+stays exactly as before.
+
+```dart
+// Once, e.g. in MaterialApp.builder: every table below follows it.
+CustomDataTableScope(
+  mobileLayout: MobileLayout.auto,   // cards below the breakpoint
+  mobileBreakpoint: 600,             // width of the TABLE's own space
+  cardLabels: const CdtCardLabels(sort: 'Sort', sortDefault: 'Default'),
+  child: child,
+)
+
+// Per table: opt out (or force) regardless of the scope.
+CustomDataTable(mobileLayout: MobileLayout.table, ...)   // reports, ledgers
+CustomDataTable(mobileLayout: MobileLayout.cards, ...)   // always cards
+```
+
+Resolution: `CustomDataTable.mobileLayout` -> nearest `CustomDataTableScope`
+-> `MobileLayout.table`. `auto` shows cards when the table's available width
+(measured with a `LayoutBuilder`, not the screen) is below `mobileBreakpoint`
+(widget value, else scope, else 600).
+
+A card has: selection checkbox, a bold title (first column), a muted subtitle
+(second), the row-actions menu behind a top-right three-dot button (the same
+menu as the table), label / value rows for the next `cardVisibleDetails` (3)
+columns, a status chip, and **Show N more / Show less** which expands the
+remaining columns in place (plus `expandedRowBuilder` output when set). A
+**Sort** dropdown above the cards lists every sortable column (asc / desc) and
+*Default* (original order). The toolbar, search, column chooser, export, bulk
+bar, empty / loading states and pagination are unchanged; totals appear in a
+compact *Totals* panel above the pagination.
+
+### Choosing the columns: `TableColumn.cardRole`
+
+| Role | Effect |
+| --- | --- |
+| `auto` (default) | decided by the rules below |
+| `title` / `subtitle` / `chip` | first explicit column of that role wins |
+| `detail` | a label / value row |
+| `hidden` | never on a card (the table still shows it) |
+
+Auto rules, on the visible data columns in on-screen order (so the column
+chooser applies live): explicit roles first; title = first remaining column;
+chip = first remaining column whose key looks like a status (`status`, `state`,
+`stage`, `badge`, `approval`, `paid` / `is_paid`, `payment_status`, camelCase too; a column
+with a `customCellBuilder` is preferred); subtitle = next column when at least
+3 are still free; everything else is a detail (first `cardVisibleDetails`
+visible, the rest under *Show N more*). A column's `customCellBuilder`,
+`valueFormatter` and `rowFormattingRules` colours are used on the card.
+
+### More card options
+
+* `onRowTap(context, rowIndex, rowData)` - card tap. Without it, a tap fires
+  `onCellTap` for the first `clickable` column.
+* `cardBuilder: (context, TableCardInfo info) => Widget` - fully custom card;
+  `info` carries the row, selection, expansion, accent and the three-dot menu.
+* `cardLabels: CdtCardLabels(...)` - copy for Sort / Default / Show N more /
+  Show less / Show details / Totals (also settable on the scope).
+* `rowAccentBuilder` draws a 3px accent bar on the card's left edge.
+
+Cards are table-less: column header filters, freezing, resizing, reordering
+and inline editing have no UI there (active filters still apply). Sorting,
+selection and expansion are shared with the table, so rotating a device across
+the breakpoint keeps them.
+
 ## Install
 
 ### From pub.dev (when published)
 
 ```yaml
 dependencies:
-  custom_data_table: ^0.2.0
+  custom_data_table: ^0.3.0
 ```
 
 ### From GitHub
@@ -58,7 +126,7 @@ dependencies:
   custom_data_table:
     git:
       url: https://github.com/arifnoumankhan/custom-data-table.git
-      ref: v0.2.0   # or main for latest
+      ref: v0.3.0   # or main for latest
 ```
 
 ### Local path (development)

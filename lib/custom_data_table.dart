@@ -3,6 +3,7 @@
 /// lightweight read-only variant.
 library custom_data_table;
 
+export 'src/models/mobile_layout.dart';
 export 'src/models/pagination_per_page_option.dart';
 export 'src/models/table_action.dart';
 export 'src/models/table_column.dart';

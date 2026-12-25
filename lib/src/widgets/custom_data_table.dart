@@ -9,11 +9,14 @@ import 'package:flutter/semantics.dart' show OrdinalSortKey;
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/mobile_layout.dart';
 import '../models/pagination_per_page_option.dart';
 import '../models/table_action.dart';
 import '../models/table_column.dart';
 import '../theme/table_theme.dart';
+import '../utils/card_roles.dart';
 import '../utils/hairline.dart';
+import 'cards/table_card_list.dart';
 import 'custom_pagination_control_widget.dart';
 import 'expansion/expanded_row_shell.dart';
 import 'popover/column_filter_popover.dart';
@@ -305,6 +308,31 @@ class CustomDataTable extends StatefulWidget {
   final String? emptyStateTitle;
   final String? emptyStateClearLabel;
 
+  // --- Mobile card view (all optional; default keeps the table) ---
+
+  /// How rows render on narrow widths. `null` follows the nearest
+  /// [CustomDataTableScope], and without one the classic table.
+  final MobileLayout? mobileLayout;
+
+  /// Width (of this table's own available space) below which
+  /// [MobileLayout.auto] switches to cards. `null` follows the scope, then 600.
+  final double? mobileBreakpoint;
+
+  /// Copy of the card chrome (Sort, Show N more, ...). `null` follows the
+  /// scope, then English.
+  final CdtCardLabels? cardLabels;
+
+  /// Replaces the built-in card of every row entirely.
+  final TableCardBuilder? cardBuilder;
+
+  /// Detail rows always visible on a card before "Show N more".
+  final int cardVisibleDetails;
+
+  /// Fired when a card (or any non-interactive part of it) is tapped. Without
+  /// it, a tap fires [onCellTap] for the first clickable column.
+  final void Function(BuildContext context, int rowIndex, Map<String, dynamic> rowData)?
+      onRowTap;
+
   const CustomDataTable({
     super.key,
     // Legacy
@@ -455,6 +483,13 @@ class CustomDataTable extends StatefulWidget {
     this.expandedRowLayout = ExpandedRowLayout.stickyViewport,
     this.emptyStateTitle,
     this.emptyStateClearLabel,
+    // Mobile card view
+    this.mobileLayout,
+    this.mobileBreakpoint,
+    this.cardLabels,
+    this.cardBuilder,
+    this.cardVisibleDetails = 3,
+    this.onRowTap,
   })  : assert((headers != null && rows != null) || (columns != null && data != null),
             'Either provide headers/rows or columns/data'),
         assert(
@@ -516,6 +551,9 @@ class _CustomDataTableState extends State<CustomDataTable> {
 
   late ScrollController _horizontalScrollController;
   late ScrollController _verticalScrollController;
+  // Own controller for the card list so a table <-> cards switch never has
+  // two scroll positions on one controller.
+  final ScrollController _cardScrollController = ScrollController();
   ScrollController? _headerHorizontalScrollController;
   ScrollController? _footerHorizontalScrollController;
   bool _isSyncingScroll = false;
@@ -657,6 +695,7 @@ class _CustomDataTableState extends State<CustomDataTable> {
     _horizontalScrollController.dispose();
     _verticalScrollController.removeListener(_onBodyVScroll);
     _verticalScrollController.dispose();
+    _cardScrollController.dispose();
     _bodyScrolled.dispose();
     _headerHorizontalScrollController?.dispose();
     _footerHorizontalScrollController?.dispose();
@@ -1668,8 +1707,10 @@ class _CustomDataTableState extends State<CustomDataTable> {
           bottomRight: _shrinkRadius(b.bottomRight, bw),
         );
 
+    final cardScope = CustomDataTableScope.maybeOf(context);
     return LayoutBuilder(builder: (context, constraints) {
       _updateStretchBonus(constraints.maxWidth - 2 * bw);
+      final cards = _cardsActive(cardScope, constraints.maxWidth);
       final parentMaxHeight = constraints.maxHeight.isFinite
           ? constraints.maxHeight
           : MediaQuery.of(context).size.height;
@@ -1721,6 +1762,14 @@ class _CustomDataTableState extends State<CustomDataTable> {
                       ),
                     ),
 
+                  // ---- Card body (mobile card view) ----
+                  if (cards)
+                    Expanded(
+                      child: ClipRect(
+                        child: _buildCardBody(context, cellStyle, cardScope),
+                      ),
+                    )
+                  else
                   // ---- Table body ----
                   Expanded(
                     child: ClipRect(
@@ -1778,7 +1827,9 @@ class _CustomDataTableState extends State<CustomDataTable> {
                   ),
 
                   // ---- Footer row ----
-                  if (widget.totalRow != null ||
+                  if (cards)
+                    _buildCardTotals(context, totalStyle, cardScope)
+                  else if (widget.totalRow != null ||
                       (widget.totalRowByColumnKey != null &&
                           widget.totalRowByColumnKey!.isNotEmpty)) ...[
                     _buildTotalRow(context, totalStyle),
@@ -3556,7 +3607,14 @@ class _CustomDataTableState extends State<CustomDataTable> {
   }
 
   Widget _buildSumTotalsRow(BuildContext context, TextStyle tStyle) {
-    if (!widget.showSumTotals || _displayData.isEmpty) return const SizedBox.shrink();
+    final footerByKey = _sumFooterByKey();
+    if (footerByKey.isEmpty) return const SizedBox.shrink();
+    return _buildFooterScrollable(context, tStyle, footerByKey);
+  }
+
+  /// Column sums for `showSumTotals` (empty when off, no rows or no numbers).
+  Map<String, String> _sumFooterByKey() {
+    if (!widget.showSumTotals || _displayData.isEmpty) return const {};
 
     final totals = <String, double>{};
     for (final col in _visibleColumns) {
@@ -3568,12 +3626,9 @@ class _CustomDataTableState extends State<CustomDataTable> {
           .toList();
       if (nums.isNotEmpty) totals[col.key] = nums.fold(0.0, (a, b) => a + b);
     }
-    if (totals.isEmpty) return const SizedBox.shrink();
-
-    final footerByKey = <String, String>{
+    return {
       for (final entry in totals.entries) entry.key: CdtFooterStyle.formatSum(entry.value),
     };
-    return _buildFooterScrollable(context, tStyle, footerByKey);
   }
 
   double? _parseNum(dynamic v) {
@@ -3611,6 +3666,426 @@ class _CustomDataTableState extends State<CustomDataTable> {
   }
 
   String _formatHeader(String h) => _stylePreset.headerUppercase ? h.toUpperCase() : h;
+
+  // ---------------------------------------------------------------------------
+  // Mobile card view
+  // ---------------------------------------------------------------------------
+
+  /// Cards replace the table when the mode (widget, else scope, else table)
+  /// is `cards`, or `auto` and this table's own width is below the breakpoint.
+  bool _cardsActive(CustomDataTableScope? scope, double maxWidth) {
+    final mode = widget.mobileLayout ?? scope?.mobileLayout ?? MobileLayout.table;
+    switch (mode) {
+      case MobileLayout.table:
+        return false;
+      case MobileLayout.cards:
+        return true;
+      case MobileLayout.auto:
+        final bp = widget.mobileBreakpoint ?? scope?.mobileBreakpoint ?? 600;
+        return maxWidth.isFinite && maxWidth < bp;
+    }
+  }
+
+  List<TableColumn> _cardDataColumns() =>
+      _visibleColumns.where((c) => !_systemKeys.contains(c.key)).toList();
+
+  /// Same effect as tapping a sortable header, from the card Sort dropdown.
+  /// `key == null` restores the original (unsorted) order. Selection follows
+  /// the rows (by id) through the re-order.
+  void _applyCardSort(String? key, bool asc) {
+    if (!widget.enableSorting) return;
+    final selectedIds = <String>{
+      for (final i in _selectedRows)
+        if (i < _displayData.length) _rowId(_displayData[i]),
+    };
+    setState(() {
+      if (key == null) {
+        _sortColIndex = null;
+        _sortColumnKey = null;
+        _sortAsc = true;
+        _sortConfigs.clear();
+        _applyFilters();
+      } else {
+        _sortColIndex = _columns.indexWhere((c) => c.key == key);
+        _sortColumnKey = key;
+        _sortAsc = asc;
+        _sortConfigs.clear();
+        if (widget.enableMultiSort) {
+          _sortConfigs.add(SortConfig(columnKey: key, ascending: asc, priority: 0));
+        }
+        _sortData();
+      }
+      if (_selectedRows.isNotEmpty) {
+        _selectedRows = {
+          for (var i = 0; i < _displayData.length; i++)
+            if (selectedIds.contains(_rowId(_displayData[i]))) i,
+        };
+      }
+      widget.onDataSorted?.call(List.from(_displayData));
+    });
+    if (selectedIds.isNotEmpty) _notifySelectionChanged();
+  }
+
+  Widget _cardCheckbox({
+    required bool? value,
+    required bool tristate,
+    required ValueChanged<bool?> onChanged,
+    required String semanticLabel,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    return Semantics(
+      label: semanticLabel,
+      child: Checkbox(
+        value: value,
+        tristate: tristate,
+        onChanged: onChanged,
+        activeColor: cs.primary,
+        visualDensity: VisualDensity.compact,
+        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(3)),
+        side: WidgetStateBorderSide.resolveWith((states) => BorderSide(
+            color: states.contains(WidgetState.selected) ? cs.primary : cs.onSurfaceVariant,
+            width: 1.5)),
+      ),
+    );
+  }
+
+  Widget _buildCardBody(
+      BuildContext context, TextStyle cellStyle, CustomDataTableScope? scope) {
+    final resolved = _resolvedStyle!;
+    final labels = widget.cardLabels ?? scope?.cardLabels ?? const CdtCardLabels();
+    final cols = _cardDataColumns();
+    final roles = resolveCardRoles(cols, visibleDetailCount: widget.cardVisibleDetails);
+
+    final sortCols =
+        widget.enableSorting ? cols.where((c) => c.sortable).toList() : <TableColumn>[];
+    final options = <CdtSortOption>[
+      CdtSortOption(key: null, ascending: true, label: labels.sortDefault),
+      for (final c in sortCols) ...[
+        CdtSortOption(key: c.key, ascending: true, label: c.header),
+        CdtSortOption(key: c.key, ascending: false, label: c.header),
+      ],
+    ];
+    bool isCurrent(CdtSortOption o) => o.key == null
+        ? _sortColumnKey == null
+        : (_sortColumnKey == o.key && _sortAsc == o.ascending);
+    final current = options.firstWhere(isCurrent, orElse: () => options.first);
+
+    final showSelectAll = widget.enableRowSelection && widget.showSelectAllCheckbox;
+    final hasSortBar = sortCols.isNotEmpty || showSelectAll;
+    final lead = hasSortBar ? 1 : 0;
+
+    final skeleton = widget.isLoading &&
+        widget.loadingWidget == null &&
+        widget.skeletonLoading &&
+        _displayData.isEmpty;
+    final empty = !widget.isLoading && _displayData.isEmpty;
+    final rowCount = (skeleton || empty) ? 1 : _displayData.length;
+
+    Widget sortBar() {
+      bool? all;
+      if (_displayData.isEmpty || _selectedRows.isEmpty) {
+        all = false;
+      } else if (_selectedRows.length == _displayData.length) {
+        all = true;
+      }
+      return CdtCardSortBar(
+        resolved: resolved,
+        controller: _popover,
+        sortLabel: labels.sort,
+        options: sortCols.isEmpty ? const [] : options,
+        current: current,
+        isCurrent: isCurrent,
+        onSelected: (o) => _applyCardSort(o.key, o.ascending),
+        selectAll: showSelectAll
+            ? _cardCheckbox(
+                value: all,
+                tristate: true,
+                // Partial -> select all, all -> clear (the tristate tap cycle
+                // would otherwise re-select on the last step).
+                onChanged: (_) => _onSelectAllChanged(all != true),
+                semanticLabel: widget.selectAllLabel ?? 'Select all')
+            : null,
+      );
+    }
+
+    final list = NotificationListener<ScrollStartNotification>(
+      onNotification: (_) {
+        // Popovers are anchored at open time: drop them when the list moves.
+        if (_popover.isOpen) _popover.close(restoreFocus: false);
+        return false;
+      },
+      child: ListView.builder(
+        controller: _cardScrollController,
+        padding: const EdgeInsets.all(10),
+        addAutomaticKeepAlives: false,
+        itemCount: lead + rowCount,
+        itemBuilder: (context, i) {
+          if (i < lead) {
+            return Padding(padding: const EdgeInsets.only(bottom: 10), child: sortBar());
+          }
+          final r = i - lead;
+          if (skeleton) return CdtCardSkeleton(resolved: resolved);
+          if (empty) {
+            return widget.emptyStateWidget != null
+                ? Center(child: widget.emptyStateWidget)
+                : Align(alignment: Alignment.topLeft, child: _buildDefaultEmpty(context));
+          }
+          if (r >= _displayData.length) return const SizedBox.shrink();
+          return Padding(
+            padding: EdgeInsets.only(bottom: r == _displayData.length - 1 ? 0 : 10),
+            child: _buildCard(context, r, cellStyle, roles, cols, labels),
+          );
+        },
+      ),
+    );
+
+    return ColoredBox(
+      color: resolved.hoverOpaque,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          list,
+          if (widget.isLoading && !skeleton)
+            Positioned.fill(
+              child: _buildOverlay(
+                context,
+                dim: true,
+                child: widget.loadingWidget ?? const CircularProgressIndicator(),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Value of [col] for a card: the column's own builder when present (pills,
+  /// amounts, images keep their look), else formatted text.
+  Widget _cardCell(
+    BuildContext context,
+    TableColumn col,
+    Map<String, dynamic> rowData,
+    int index,
+    TextStyle style, {
+    TextAlign textAlign = TextAlign.left,
+    int maxLines = 2,
+  }) {
+    final value = rowData[col.key];
+    final display =
+        col.valueFormatter != null ? col.valueFormatter!(value) : value?.toString() ?? '';
+    Widget content;
+    if (col.customCellBuilder != null) {
+      content = col.customCellBuilder!(context, value, rowData, index, _columns.indexOf(col));
+    } else if (display.isEmpty) {
+      content = Text('\u2014',
+          style: style.copyWith(color: _resolvedStyle!.iconFaint), textAlign: textAlign);
+    } else {
+      content = Text(display,
+          style: style,
+          textAlign: textAlign,
+          maxLines: maxLines,
+          overflow: TextOverflow.ellipsis);
+    }
+    if (widget.enableCopyToClipboard && display.isNotEmpty) {
+      content = GestureDetector(
+        onLongPress: () {
+          Clipboard.setData(ClipboardData(text: display));
+          showTableToast(context, 'Copied to clipboard');
+        },
+        child: content,
+      );
+    }
+    return content;
+  }
+
+  Widget? _cardActionsMenu(BuildContext context, Map<String, dynamic> rowData, int index) {
+    if (!_columns.any((c) => c.key == '_actions')) return null;
+    if (widget.actionWidgets != null && widget.actionWidgets!.isNotEmpty) {
+      return Row(mainAxisSize: MainAxisSize.min, children: widget.actionWidgets!);
+    }
+    final visible =
+        (widget.actions ?? const <TableAction>[]).where((a) => a.shouldShow?.call(rowData) ?? true).toList();
+    if (visible.isEmpty) return null;
+    return TableRowActionsButton(
+      controller: _popover,
+      id: 'row:$index',
+      actions: visible,
+      style: _resolvedStyle,
+      size: 36,
+      onActionSelected: (a) => widget.onActionTap?.call(context, index, a.key, rowData),
+    );
+  }
+
+  Widget _buildCard(
+    BuildContext context,
+    int index,
+    TextStyle cellStyle,
+    CardRoles roles,
+    List<TableColumn> cols,
+    CdtCardLabels labels,
+  ) {
+    final resolved = _resolvedStyle!;
+    final cs = Theme.of(context).colorScheme;
+    final rowData = _displayData[index];
+    final rule = _matchFormattingRule(rowData, index);
+    final style = _effectiveCellStyle(cellStyle, rule);
+    final accent = widget.rowAccentBuilder?.call(context, index, rowData);
+    final selected = _selectedRows.contains(index);
+    final rowId = _rowId(rowData);
+    final expanded = _expandedRowIds.contains(rowId);
+    final menu = _cardActionsMenu(context, rowData, index);
+    final onSelected =
+        widget.enableRowSelection ? (bool? v) => _onRowSelectionChanged(index, v) : null;
+    void toggle() => setState(() {
+          if (!_expandedRowIds.remove(rowId)) _expandedRowIds.add(rowId);
+        });
+
+    if (widget.cardBuilder != null) {
+      return KeyedSubtree(
+        key: ValueKey('card_$rowId'),
+        child: widget.cardBuilder!(
+          context,
+          TableCardInfo(
+            rowIndex: index,
+            rowData: rowData,
+            selected: selected,
+            onSelectedChanged: onSelected,
+            expanded: expanded,
+            onToggleExpanded: toggle,
+            accent: accent,
+            actionsMenu: menu,
+            columns: cols,
+          ),
+        ),
+      );
+    }
+
+    final titleCol = roles.title;
+    final subtitleCol = roles.subtitle;
+    final chipCol = roles.chip;
+    final hasMore = roles.moreDetails.isNotEmpty;
+    final hasExpansion = widget.expandedRowBuilder != null;
+
+    Widget? chip;
+    if (chipCol != null) {
+      final raw = rowData[chipCol.key];
+      final text = chipCol.valueFormatter != null
+          ? chipCol.valueFormatter!(raw)
+          : raw?.toString() ?? '';
+      if (chipCol.customCellBuilder != null) {
+        chip = _cardCell(context, chipCol, rowData, index, style);
+      } else if (text.isNotEmpty) {
+        chip = DecoratedBox(
+          decoration: BoxDecoration(
+            color: resolved.surfaceHighOpaque,
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+            child: Text(text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: style.copyWith(fontSize: 11.5, color: cs.onSurface)),
+          ),
+        );
+      }
+    }
+
+    // Row tap: explicit onRowTap, else onCellTap of the first clickable column.
+    VoidCallback? onTap;
+    if (widget.onRowTap != null) {
+      onTap = () => widget.onRowTap!(context, index, rowData);
+    } else if (widget.onCellTap != null) {
+      final ordered = <TableColumn>[
+        if (titleCol != null) titleCol,
+        if (subtitleCol != null) subtitleCol,
+        ...roles.visibleDetails,
+        ...roles.moreDetails,
+        if (chipCol != null) chipCol,
+      ];
+      final tapCol = ordered.where((c) => c.clickable).firstOrNull;
+      if (tapCol != null) {
+        onTap = () =>
+            widget.onCellTap!(context, index, _userColumnIndex(tapCol), rowData[tapCol.key]);
+      }
+    }
+
+    CdtCardDetail detail(TableColumn c) => CdtCardDetail(
+          label: c.header,
+          value: _cardCell(context, c, rowData, index, style.copyWith(height: 1.3),
+              textAlign: TextAlign.right),
+        );
+
+    final String? toggleLabel = (hasMore || hasExpansion)
+        ? (expanded
+            ? labels.showLess
+            : (hasMore ? labels.showMoreLabel(roles.moreDetails.length) : labels.showDetails))
+        : null;
+
+    return KeyedSubtree(
+      key: ValueKey('card_$rowId'),
+      child: CdtRowCard(
+        resolved: resolved,
+        background: _rowBackground(context, index, rule,
+            selected: selected, hovered: false, accent: accent),
+        selected: selected,
+        expanded: expanded,
+        accent: accent,
+        onTap: onTap,
+        checkbox: onSelected == null
+            ? null
+            : _cardCheckbox(
+                value: selected,
+                tristate: false,
+                onChanged: onSelected,
+                semanticLabel: widget.selectRowLabel ?? 'Select row'),
+        title: titleCol == null
+            ? null
+            : _cardCell(context, titleCol, rowData, index,
+                style.copyWith(fontSize: 14, fontWeight: FontWeight.w600, height: 1.25)),
+        subtitle: subtitleCol == null
+            ? null
+            : _cardCell(context, subtitleCol, rowData, index,
+                style.copyWith(fontSize: 11.5, height: 1.25, color: resolved.onSurfaceMuted),
+                maxLines: 1),
+        actionsMenu: menu,
+        chip: chip,
+        details: [for (final c in roles.visibleDetails) detail(c)],
+        moreDetails: expanded ? [for (final c in roles.moreDetails) detail(c)] : const [],
+        expansion: (expanded && hasExpansion)
+            ? widget.expandedRowBuilder!(context, index, rowData)
+            : null,
+        onToggleExpanded: toggleLabel == null ? null : toggle,
+        toggleLabel: toggleLabel,
+      ),
+    );
+  }
+
+  /// Compact "Totals" panel (cards have no column-aligned footer row).
+  Widget _buildCardTotals(
+      BuildContext context, TextStyle totalStyle, CustomDataTableScope? scope) {
+    if (!_hasFooterContent) return const SizedBox.shrink();
+    final byKey = (widget.totalRow != null ||
+            (widget.totalRowByColumnKey != null && widget.totalRowByColumnKey!.isNotEmpty))
+        ? _footerCellsByColumnKey()
+        : _sumFooterByKey();
+    final entries = <MapEntry<String, String>>[];
+    final labelKey = _firstFooterDataKey;
+    for (final c in _cardDataColumns()) {
+      final text = byKey[c.key] ?? '';
+      if (text.isEmpty) continue;
+      final isLabel = c.key == labelKey && RegExp(r'\p{L}{2,}', unicode: true).hasMatch(text);
+      entries.add(MapEntry(isLabel ? '' : c.header, text));
+    }
+    if (entries.isEmpty) return const SizedBox.shrink();
+    final labels = widget.cardLabels ?? scope?.cardLabels ?? const CdtCardLabels();
+    return CdtCardTotals(
+      resolved: _resolvedStyle!,
+      label: labels.totals,
+      entries: entries,
+      valueStyle: totalStyle,
+    );
+  }
 
   // ---------------------------------------------------------------------------
   // Scrollbar helpers

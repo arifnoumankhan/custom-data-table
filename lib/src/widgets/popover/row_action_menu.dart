@@ -112,6 +112,7 @@ class TableRowActionsButton extends StatefulWidget {
     this.style,
     this.revealed = true,
     this.tooltip = 'Actions',
+    this.size = 26,
   });
 
   final TablePopoverController controller;
@@ -123,6 +124,9 @@ class TableRowActionsButton extends StatefulWidget {
   final TableStyleResolved? style;
   final bool revealed;
   final String tooltip;
+
+  /// Side of the square hit area (26 in the table, larger on cards).
+  final double size;
 
   @override
   State<TableRowActionsButton> createState() => _TableRowActionsButtonState();
@@ -186,11 +190,11 @@ class _TableRowActionsButtonState extends State<TableRowActionsButton> {
                     splashColor: Colors.transparent,
                     splashFactory: NoSplash.splashFactory,
                     child: SizedBox(
-                      width: 26,
-                      height: 26,
+                      width: widget.size,
+                      height: widget.size,
                       child: Icon(
                         Icons.more_vert,
-                        size: 16,
+                        size: widget.size > 26 ? 20 : 16,
                         color: (isOpen || _hovered)
                             ? cs.onSurface
                             : st.iconMuted,
