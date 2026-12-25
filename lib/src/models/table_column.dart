@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'mobile_layout.dart' show CardColumnRole;
+
 /// Controls how cell text is handled when it overflows the column width.
 enum TableTextOverflow {
   /// Text wraps to the next line (default).
@@ -57,6 +59,10 @@ class TableColumn {
   /// Lock column visible — excluded from visibility menu, always rendered.
   final bool alwaysVisible;
 
+  /// Role of this column in the mobile card view (see [MobileLayout]).
+  /// [CardColumnRole.auto] (default) lets the table decide.
+  final CardColumnRole cardRole;
+
   const TableColumn({
     required this.key,
     required this.header,
@@ -68,6 +74,7 @@ class TableColumn {
     this.customCellBuilder,
     this.valueFormatter,
     this.alwaysVisible = false,
+    this.cardRole = CardColumnRole.auto,
   });
 }
 

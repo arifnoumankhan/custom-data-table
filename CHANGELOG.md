@@ -1,3 +1,19 @@
+## 0.3.0
+
+**Mobile card view.** Fully backward compatible: every addition is optional and
+the default everywhere is still the table, so existing consumers see no change.
+See "Mobile card view" in the README.
+
+* **`MobileLayout { table, cards, auto }`** + `CustomDataTable.mobileLayout`, `mobileBreakpoint` (default 600, measured on the table's own available width), `cardLabels`, `cardBuilder`, `cardVisibleDetails` (3) and `onRowTap`.
+* **`CustomDataTableScope`** - an app-wide default (layout, breakpoint, labels) set once, e.g. in `MaterialApp.builder`; a table's own `mobileLayout` always wins, so report-style screens can opt out with `MobileLayout.table`.
+* **`TableColumn.cardRole`** (`auto`, `title`, `subtitle`, `chip`, `detail`, `hidden`) with automatic assignment: first column title, second subtitle, status-like key chip, next three details, the rest under "Show N more".
+* **Card contents**: selection checkbox + select-all, three-dot row menu (same menu as the table), label / value rows, status chip, in-place "Show N more / Show less" (also reveals `expandedRowBuilder` content), left accent bar for `rowAccentBuilder`, row formatting rules, `customCellBuilder` / `valueFormatter` honoured.
+* **Sort dropdown** above the cards (sortable columns, asc / desc, "Default" restores the original order). Selection follows the rows by id through a card sort.
+* Skeleton cards on first load, dim spinner on reload, the existing empty state, a compact "Totals" panel (replaces the column-aligned footer in card mode).
+* `TableRowActionsButton` gets an optional `size` (default 26, unchanged).
+* New public types: `MobileLayout`, `CardColumnRole`, `CdtCardLabels`, `TableCardInfo`, `TableCardBuilder`, `CustomDataTableScope`.
+* Example app: new "Phone view" toggle in the app bar.
+
 ## 0.2.0
 
 Visual redesign of the whole table card. **No breaking API changes**: every new
